@@ -23,7 +23,7 @@
 #
 # Outputs: $MY_WORK_DIR/Out/Judge/Naca/runs/ens_transolver/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
 # Afterwards, on a machine with a GPU:
-#   python olgp/judge/evaluate.py --jobs 4 && python olgp/judge/report.py
+#   python -m olgp.judge.evaluate --jobs 4 && python -m olgp.judge.report && python -m olgp.judge.plot_fields
 
 ### ADAPT PER USER ###
 CLUSTER_USER=oheinima # find this by running `id -un` on iccvlabsrv

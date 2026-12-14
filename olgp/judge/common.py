@@ -98,6 +98,23 @@ def load_targets(root):
     return f, {"val": data["y_val"], "test": data["y_test"]}
 
 
+def load_judge(run_dir, split="test"):
+    """Mean and std [N, P] of the judge in run_dir (.../ensemble_<e>): from judge.pt, or from the members' predictions."""
+    judge_path = os.path.join(run_dir, "judge.pt")
+    if os.path.exists(judge_path):
+        judge = torch.load(judge_path, weights_only=True)[split]
+        return judge["mean"], judge["std"]
+    members = torch.stack([torch.load(os.path.join(run_dir, f"member_{k}", "predictions.pt"), weights_only=True)[split]
+                           for k in range(N_MEMBERS)])
+    return members.mean(dim=0), members.std(dim=0)
+
+
+def percentile_samples(f, y):
+    """Test samples at the 25th, 50th and 75th percentile of the error of the prediction f, as in olgp/uq/uq_evaluator.py."""
+    order = torch.argsort(rel_l2_per_sample(f, y))
+    return {name: order[int(len(order) * q)].item() for name, q in (("25th", 0.25), ("50th", 0.50), ("75th", 0.75))}
+
+
 # ==========================================
 # Prediction
 # ==========================================

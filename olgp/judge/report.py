@@ -11,6 +11,8 @@ Usage:
     python olgp/judge/report.py                                   # judges with all500 / ep500 in the main table
     python olgp/judge/report.py --main tiny__all500__ep20 small__all500__ep500
     python olgp/judge/report.py --pairing own                     # target s scored by its own judge repetition s
+
+Field figures on the mesh (truth, error, judge and baseline std): python -m olgp.judge.plot_fields
 """
 import argparse
 import os

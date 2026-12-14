@@ -14,9 +14,9 @@ import numpy as np
 import torch
 import yaml
 
-from olgp.judge.common import N_MEMBERS, SHARED_ENSEMBLE, TARGETS, judge_root, load_cfg, load_targets, rel_l2_per_sample
+from olgp.judge.common import SHARED_ENSEMBLE, TARGETS, judge_root, load_cfg, load_judge, load_targets, percentile_samples
 from olgp.judge.evaluate import load_results
-from olgp.judge.metrics import PROBABILISTIC, calibrated_std, ensemble_moments, judge_scores
+from olgp.judge.metrics import PROBABILISTIC, calibrated_std, judge_scores
 
 
 def summarize(values):
@@ -57,17 +57,10 @@ def main():
     ensemble = SHARED_ENSEMBLE if args.pairing == "shared" else target
     f_all, y = load_targets(root)
     f, y = f_all[target]["test"], y["test"]
-    order = torch.argsort(rel_l2_per_sample(f, y))
-    samples = [order[int(len(order) * q)].item() for q in (0.25, 0.50, 0.75)]
+    samples = list(percentile_samples(f, y).values())
 
-    run_dir = os.path.join(root, "runs", args.method, args.config, f"ensemble_{ensemble}")
-    if os.path.exists(os.path.join(run_dir, "judge.pt")):
-        judge = torch.load(os.path.join(run_dir, "judge.pt"), weights_only=True)["test"]
-        judge_mean, judge_std = judge["mean"][samples], judge["std"][samples]
-    else:
-        members = [torch.load(os.path.join(run_dir, f"member_{k}", "predictions.pt"), weights_only=True)["test"][samples] for k in range(N_MEMBERS)]
-        judge_mean, judge_std = ensemble_moments(torch.stack(members))
-    std = judge_scores(f[samples], judge_mean, judge_std)["u"]
+    judge_mean, judge_std = load_judge(os.path.join(root, "runs", args.method, args.config, f"ensemble_{ensemble}"))
+    std = judge_scores(f[samples], judge_mean[samples], judge_std[samples])["u"]
     if args.calib == "cal":
         a, b = (values(name)[0] for name in ("cal_a", "cal_b"))  # fitted by evaluate.py for this target
         std = calibrated_std(std, a, b)

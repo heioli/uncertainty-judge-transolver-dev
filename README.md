@@ -14,6 +14,7 @@ REEF-GP adds uncertainty estimates to a pretrained neural operator without retra
 |------|-------------|
 | `olgp/gpp/` | Base GP code: kernels, constraints and configuration |
 | `olgp/uq/` | UQ methods: REEF-GP (`uq_ours.py`), deep ensembles, MC Dropout, Laplace, PNO, input perturbation |
+| `olgp/judge/` | Judge benchmark: small models that score a frozen backbone, evaluated against the UQ methods on the same backbones |
 | `olgp/baselines/` | Transolver backbone trainer and evaluator |
 | `olgp/preprocessing/` | Per-dataset preprocessing (Elasticity, NACA, Pipe, Car, Ahmed) and MMD OOD scores |
 | `olgp/compare_results.py` | Collects the results of all UQ methods into tables and comparison figures |
@@ -128,6 +129,46 @@ python olgp/compare_results.py --problems naca car
 ```
 
 Methods that were not run are skipped. Everything is saved to `./Out/Baselines/transolver/Comparison`. If the MMD scores were computed, a table of metrics per geometry-novelty quartile (Q1–Q4) is also generated.
+
+## Judge benchmark
+
+A judge is a small model trained on the same task as the backbone and used only to score the backbone's errors. For a backbone prediction `f`, a judge with mean `g` and standard deviation `sigma_g` gives the score `u = sqrt((f - g)^2 + sigma_g^2)` at every mesh point. The predictive distribution is `N(f, u^2)`, or `N(f, a^2 u^2 + b^2)` with `a`, `b` fitted on the validation split. The baseline judge is an ensemble of 5 small Transolvers (`ens_transolver`). Everything is evaluated on the pretrained backbones of seeds 0–4 (the targets), so the backbones of step 3 and, for the reference rows, the UQ methods of step 4 must exist.
+
+```bash
+export PYTHONPATH=.
+python olgp/judge/prepare.py hydra.output_subdir=null      # once: backbone and REEF-GP / LUNO-LA predictions on validation and test
+python -m olgp.judge.selfcheck                             # metric checks; reproduces the stored Deep Ensemble and REEF-GP numbers
+python olgp/judge/train_member.py -m judge.size=tiny,small,full judge.data=all500,rand125,central125 judge.epochs=500,100,20 judge.member=0,1,2,3,4
+python olgp/judge/evaluate.py --jobs 4                     # metrics of every finished judge and of the reference methods
+python olgp/judge/report.py                                # tables and figures in Out/Judge/<DATASET_NAME>/report
+python olgp/judge/export_headline.py --config tiny__all500__ep500   # optional: adds this judge as a row of olgp/compare_results.py
+```
+
+The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other; finished runs are skipped when it is repeated). `scripts/runai/run_naca_judge.sh` submits the grid to the cluster as one job per training run (one GPU each), so it uses as many GPUs as are free.
+
+| File in `olgp/judge/` | Content |
+|-----------------------|---------|
+| `common.py` | Configs, folders, data splits, prediction |
+| `prepare.py` | Stores what the judges are compared against |
+| `train_member.py` | Trains one judge member |
+| `metrics.py` | Judge scores, calibration, metrics |
+| `evaluate.py` | Evaluates stored judges and reference methods into `eval/results_long.csv` |
+| `report.py`, `export_headline.py` | Tables and figures |
+| `selfcheck.py` | Checks of the evaluation code |
+
+The grid varies three settings of the judge, defined in `configs/config_judge.yaml`; a configuration is named `<size>__<data>__ep<epochs>`:
+
+| Setting | Values |
+|---------|--------|
+| `judge.size` | `full` (the backbone's architecture, 713,665 parameters), `small` (25,969), `tiny` (3,801) |
+| `judge.data` | `all500` (the backbone's training samples), `rand125` (random quarter), `central125` (the 125 training geometries closest to the others in MMD); extra data that no other method sees: `pool500`, `pool1500` |
+| `judge.epochs` | `500`, `100`, `20`. One epoch is always `N_train` samples (125 steps on NACA), so a judge trained on a subset gets the same number of updates |
+
+A judge is trained without any backbone, so each configuration has one ensemble of 5 members (training seeds 1000–1004) that scores all 5 targets. The mean ± std over the targets therefore shows the variation between backbones, not that of retraining the judge. To measure the latter, train independent repetitions (`judge.ensemble=1,2,3,4`, seeds `1000 + 5 * ensemble + member`) and pass `--pairing own` to `evaluate.py`, `report.py` and `export_headline.py`: target `s` is then scored by repetition `s`.
+
+`evaluate.py` reports the metrics of step 5, ranking metrics of the score against the backbone's error (Spearman correlation and AURC, per mesh point and per test sample), all of them also per geometry-novelty quartile, and the training and evaluation cost. Reference rows on the same targets: REEF-GP and LUNO-LA (stored predictions), `EnsJudge` (the other 4 backbones scored like a judge), `Disagree2` (disagreement with one other backbone) and `Const` (one standard deviation for all points, fitted on validation).
+
+**Adding a judge method.** Write, for every configuration, the file `Out/Judge/<DATASET_NAME>/runs/<method>/<size>__<data>__ep<epochs>/ensemble_0/judge.pt` containing `{"val": {"mean", "std"}, "test": {"mean", "std"}}` (tensors `[samples, points]` in physical units; optionally `"meta": {"params", "train_time_s", "eval_ms_per_sample"}`). `evaluate.py`, `report.py` and `export_headline.py` then treat it like the ensemble judge.
 
 ## Results
 

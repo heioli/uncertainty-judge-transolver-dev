@@ -1,0 +1,96 @@
+"""
+Checks of the judge benchmark's evaluation code. Run after prepare.py:
+
+    python -m olgp.judge.selfcheck
+
+1. Synthetic checks of the ranking metrics, the calibration and the training sampler.
+2. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
+   the Deep Ensemble and for REEF-GP (skipped if those results do not exist).
+"""
+import os
+
+import numpy as np
+import torch
+import yaml
+
+from olgp.judge.common import TARGETS, backbone_dir, judge_root, load_cfg, load_targets
+from olgp.judge.metrics import PROBABILISTIC, aurc_and_normalized, energy_score, ensemble_moments, fit_variance_calibration, probabilistic_metrics, ranking_metrics
+from olgp.judge.train_member import CyclingSampler
+
+
+def check(name, condition, detail=""):
+    print(f"[{'ok' if condition else 'FAIL'}] {name} {detail}")
+    assert condition, name
+
+
+def synthetic_checks():
+    rng = np.random.default_rng(0)
+    risk = rng.exponential(size=20000)
+    check("oracle order has nAURC 0", abs(aurc_and_normalized(risk, risk)[1]) < 1e-12)
+    random_naurc = aurc_and_normalized(rng.normal(size=risk.size), risk)[1]
+    check("random order has nAURC near 1", abs(random_naurc - 1) < 0.05, f"({random_naurc:.3f})")
+    reversed_naurc = aurc_and_normalized(-risk, risk)[1]
+    check("reversed order has nAURC above 1", reversed_naurc > 1.5, f"({reversed_naurc:.3f})")
+
+    torch.manual_seed(0)
+    score = torch.rand(200, 500) + 0.1
+    y = torch.zeros(200, 500)
+    mu = torch.sqrt(0.5 ** 2 * score ** 2 + 0.2 ** 2) * torch.randn(200, 500)  # error variance 0.25 s^2 + 0.04
+    a, b = fit_variance_calibration(score, y - mu)
+    check("calibration recovers a = 0.5, b = 0.2", abs(a - 0.5) < 0.02 and abs(b - 0.2) < 0.01, f"(a={a:.3f}, b={b:.3f})")
+    a, b = fit_variance_calibration(torch.zeros_like(score), y - mu)
+    check("zero score gives the constant-variance fit", a == 0 and abs(b - (mu.double() ** 2).mean().sqrt().item()) < 1e-12)
+    metrics = ranking_metrics(mu, score, y)
+    check("an informative score ranks better than random", metrics["point_naurc"] < 0.95 and metrics["point_spearman"] > 0.1,
+          f"(nAURC {metrics['point_naurc']:.3f}, Spearman {metrics['point_spearman']:.3f})")
+    check("a constant score has no ranking", np.isnan(ranking_metrics(mu, torch.ones_like(score), y)["sample_naurc"]))
+
+    for n in (125, 500, 1500):
+        sampler = CyclingSampler(n, per_epoch=500)
+        epochs = [list(sampler) for _ in range(6)]
+        counts = np.bincount(np.concatenate(epochs), minlength=n)
+        check(f"sampler, {n} samples: 500 draws per epoch, every sample used equally often",
+              all(len(epoch) == 500 for epoch in epochs) and counts.max() == counts.min(), f"({counts.min()} times each)")
+
+
+def reproduction_checks():
+    f_all, y = load_targets(judge_root(load_cfg()))
+    y = y["test"]
+    # The UQ scripts write their YAML to the folder of the default seed and their predictions to that of the first seed
+    yaml_dir = os.path.join(backbone_dir(), "Benchmarks")
+    data_path = os.path.join(backbone_dir(TARGETS[0]), "Benchmarks", "REEFGP_benchmark_data.pt")
+
+    path = os.path.join(yaml_dir, "benchmarks_eval_UQ_Ensemble.yaml")
+    if os.path.exists(path):
+        with open(path) as file:
+            stored = yaml.safe_load(file)["metrics"]
+        ours = probabilistic_metrics(*ensemble_moments(torch.stack([f_all[seed]["test"] for seed in TARGETS])), y)
+        for name in PROBABILISTIC:
+            check(f"Deep Ensemble {name}", abs(ours[name] - stored[name]["mean"]) <= 1e-4 * abs(stored[name]["mean"]),
+                  f"(offline {ours[name]:.6f}, stored {stored[name]['mean']:.6f})")
+    else:
+        print(f"[skip] no Deep Ensemble result at {path}")
+
+    path = os.path.join(yaml_dir, "benchmarks_eval_UQ_REEFGP.yaml")
+    if os.path.exists(path) and os.path.exists(data_path):
+        with open(path) as file:
+            stored = yaml.safe_load(file)["metrics"]
+        data = torch.load(data_path, map_location="cpu", weights_only=False)["all"]
+        check("REEF-GP was evaluated on the same test targets", np.allclose(data["gt"][0], y.numpy()))
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        for i, seed in enumerate(TARGETS):
+            mu, sigma = torch.as_tensor(data["pred"][i]), torch.as_tensor(data["std"][i])
+            ours = probabilistic_metrics(mu, sigma, y)
+            worst = max(abs(ours[name] - stored[name]["values"][i]) / abs(stored[name]["values"][i]) for name in PROBABILISTIC)
+            check(f"REEF-GP seed {seed}: rL2, NLL, CRPS, ACE, NIS", worst <= 1e-4, f"(largest relative difference {worst:.1e})")
+            es = energy_score(mu, sigma, y, device)  # other random samples than the stored value, so only close
+            check(f"REEF-GP seed {seed}: energy score", abs(es - stored["energy"]["values"][i]) <= 0.01 * stored["energy"]["values"][i],
+                  f"(offline {es:.4f}, stored {stored['energy']['values'][i]:.4f})")
+    else:
+        print(f"[skip] no REEF-GP result at {path}")
+
+
+if __name__ == "__main__":
+    synthetic_checks()
+    reproduction_checks()
+    print("All checks passed.")

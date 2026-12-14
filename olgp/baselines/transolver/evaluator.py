@@ -46,11 +46,11 @@ class TransolverEvaluator(BaselineEvaluator):
         if self.cfg.problem.inference.split == "test":
             self.logger.info(f"Loading and preparing test dataset: {os.path.join(self.pre_path_test, rf'{self.cfg.problem.name}_data.pt')}")
             dataset = torch.load(os.path.join(self.pre_path_test, rf'{self.cfg.problem.name}_data.pt'), weights_only=True)
-        elif self.cfg.problem.inference.split == "train":
-            self.logger.info(f"Loading and preparing train dataset: {os.path.join(self.pre_path, rf'{self.cfg.problem.name}_data.pt')}")
+        elif self.cfg.problem.inference.split in ("train", "val"):
+            self.logger.info(f"Loading and preparing {self.cfg.problem.inference.split} dataset: {os.path.join(self.pre_path, rf'{self.cfg.problem.name}_data.pt')}")
             dataset = torch.load(os.path.join(self.pre_path, rf'{self.cfg.problem.name}_data.pt'), weights_only=True)
         else:
-            raise ValueError(f"Invalid inference split: {self.cfg.problem.inference.split}. Must be 'train' or 'test'.")
+            raise ValueError(f"Invalid inference split: {self.cfg.problem.inference.split}. Must be 'train', 'val' or 'test'.")
         pointcloud = dataset['pointcloud'].to(**self.tkwargs) # [Nsamples, Npoints, 2]
         output_features = dataset['output_features'].to(**self.tkwargs) # [Nsamples, Npoints, Nfeatures]
         local_features = dataset['local_features'].to(**self.tkwargs) if dataset['local_features'] is not None else None # [Nsamples, Npoints, Nfeatures]
@@ -75,6 +75,11 @@ class TransolverEvaluator(BaselineEvaluator):
             X_test = X_data[:N_train, ...] # [Nsamples, Npoints, Nfeatures]
             U_test = U_data[:N_train, ...].unsqueeze(-1) # [Nsamples, Npoints, 1]
             self.logger.debug(f"Train Input Shape: {X_test.shape}, Train Output Shape: {U_test.shape}")
+        elif self.cfg.problem.inference.split == "val":
+            N_val, N_test = self.cfg.problem.data.N_val, self.cfg.problem.data.N_test
+            X_test = X_data[-N_test-N_val:-N_test, ...] # [Nsamples, Npoints, Nfeatures]
+            U_test = U_data[-N_test-N_val:-N_test, ...].unsqueeze(-1) # [Nsamples, Npoints, 1]
+            self.logger.debug(f"Validation Input Shape: {X_test.shape}, Validation Output Shape: {U_test.shape}")
         # Normalize
         X_test_norm = self.scaler_X.transform(X_test)
         U_test_norm = self.scaler_U.transform(U_test)

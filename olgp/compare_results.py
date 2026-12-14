@@ -38,6 +38,7 @@ METHODS = {  # saved name -> (ablation folder, label)
     "Perturbation": ("ablation_standard", "Perturbation"),
     "LA": ("ablation_standard", "LUNO-LA"),
     "REEFGP": ("ablation_standard", "REEF-GP"),
+    "Judge": ("judge", "Judge (ensemble)"),  # written by olgp/judge/export_headline.py
 }
 METRICS = {"rL2": "rL2", "nll": "NLL", "crps": "CRPS", "is": "NIS", "energy": "ES"}  # yaml key -> label
 

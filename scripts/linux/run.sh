@@ -1,9 +1,9 @@
 #!/bin/bash
-export PYTHONPATH="<ROOT_FOLDER>:$PYTHONPATH"
+export PYTHONPATH="/scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver:$PYTHONPATH"
 
 # REEF-GP
-python <ROOT_FOLDER>/reefgp/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/elasticity" "$@"
-python <ROOT_FOLDER>/reefgp/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/naca" "$@"
-python <ROOT_FOLDER>/reefgp/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/pipe" "$@"
-python <ROOT_FOLDER>/reefgp/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/car" "$@"
-python <ROOT_FOLDER>/reefgp/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/ahmed" "$@"
+python /scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/elasticity" "$@"
+python /scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/naca" "$@"
+python /scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/pipe" "$@"
+python /scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/car" "$@"
+python /scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver/olgp/uq/uq_ours.py --config-name config_transolver problem.uq.fit=True problem.uq.aggregation="gpoe" problem="transolver/ahmed" "$@"

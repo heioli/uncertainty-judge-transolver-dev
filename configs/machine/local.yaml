@@ -1,2 +1,2 @@
 name: "local"
-base_path: "<ROOT_FOLDER>/reefgp"
+base_path: "/scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judge_transolver"

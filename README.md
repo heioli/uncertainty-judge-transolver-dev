@@ -144,7 +144,7 @@ python olgp/judge/report.py                                # tables and figures 
 python olgp/judge/export_headline.py --config tiny__all500__ep500   # optional: adds this judge as a row of olgp/compare_results.py
 ```
 
-The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other; finished runs are skipped when it is repeated). `scripts/runai/run_naca_judge.sh` submits the grid to the cluster as one job per training run (one GPU each), so it uses as many GPUs as are free.
+The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other; when it is repeated, finished runs are skipped and an interrupted run continues from its last training state, saved every `settings.checkpoint_every_s` = 60 s). `scripts/runai/run_naca_judge.sh` submits the grid to the cluster as one job per training run (one GPU each), so it uses as many GPUs as are free.
 
 | File in `olgp/judge/` | Content |
 |-----------------------|---------|

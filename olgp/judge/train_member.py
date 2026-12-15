@@ -8,8 +8,9 @@ Trains one member of an ensemble judge. The judge method (`judge.method`) sets t
     python olgp/judge/train_member.py -m judge.size=tiny,small judge.epochs=500,100,20 judge.member=0,1,2,3,4
     python olgp/judge/train_member.py judge.method=ens_recurrent judge.size=h16b2 judge.epochs=20 judge.member=0
 
-The second form (Hydra multirun) trains the runs one after the other. A finished run (one with a predictions.pt)
-is skipped, so a command can be repeated after an interruption.
+The second form (Hydra multirun) trains the runs one after the other. A command can be repeated after an
+interruption: a finished run (one with a predictions.pt) is skipped, an unfinished one continues from its last
+training state (Models/last.pth, see BaselineTrainer).
 
 Output: Out/Judge/<Problem>/runs/<method>/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
 """
@@ -18,7 +19,7 @@ import time
 
 import hydra
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, Sampler, TensorDataset
 
 from olgp.baselines.transolver.src.testloss import RelativeLpLoss
@@ -26,6 +27,7 @@ from olgp.baselines.transolver.trainer import TransolverTrainer
 from olgp.judge.common import judge_seed, load_dataset, predict, rel_l2_per_sample, split_indices, train_indices
 from olgp.judge.recurrent_transolver import RecurrentTransolver
 from olgp.normalize import StandardScaler
+from olgp.utils import atomic_save
 
 
 class CyclingSampler(Sampler):
@@ -81,14 +83,31 @@ class JudgeTrainer(TransolverTrainer):
         self.val_loader = DataLoader(TensorDataset(X_val_norm, X_val_norm, U_val_norm), batch_size=batch_size, shuffle=False)
 
     def run(self):
-        predictions_path = os.path.join(self.output_dir, "predictions.pt")
-        if os.path.exists(predictions_path):
-            self.logger.info(f"Already finished, skipping: {predictions_path}")
+        if os.path.exists(self.predictions_path):
+            self.logger.info(f"Already finished, skipping: {self.predictions_path}")
             return
         super().run()
-        self.save_predictions(predictions_path)
 
-    def save_predictions(self, path):
+    @property
+    def predictions_path(self):
+        return os.path.join(self.output_dir, "predictions.pt")
+
+    def resume_key(self):
+        judge = OmegaConf.to_container(self.cfg.judge, resolve=True)
+        return {
+            **super().resume_key(),
+            "judge_data": judge["datas"][judge["data"]],
+            **{name: judge[name] for name in ("method", "ensemble", "recurrent")},
+        }
+
+    def training_state(self):
+        return {**super().training_state(), "sampler_queue": self.train_loader.sampler.queue}
+
+    def load_training_state(self, state):
+        super().load_training_state(state)
+        self.train_loader.sampler.queue = state["sampler_queue"]
+
+    def save_outputs(self):
         """Predictions of the best checkpoint on the validation and test splits, in physical units, and the costs."""
         checkpoint = torch.load(os.path.join(self.output_dir, "Models", "best_model.pth"), map_location=self.device, weights_only=True)
         self.model.load_state_dict(checkpoint["model_state_dict"])
@@ -107,9 +126,8 @@ class JudgeTrainer(TransolverTrainer):
             "train_indices": self.train_indices,
             **self.extra_meta(),
         }
-        torch.save(out, path + ".tmp")
-        os.replace(path + ".tmp", path)  # the file appears only when the run is complete
-        self.logger.info(f"Judge member saved: rL2 val {rl2['val']:.5f}, test {rl2['test']:.5f} | {path}")
+        atomic_save(out, self.predictions_path)  # the file appears only when the run is complete
+        self.logger.info(f"Judge member saved: rL2 val {rl2['val']:.5f}, test {rl2['test']:.5f} | {self.predictions_path}")
 
     def extra_meta(self):
         """Further entries of the saved `meta`, for the trainers of other judge methods."""

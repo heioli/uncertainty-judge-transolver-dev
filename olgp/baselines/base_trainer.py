@@ -1,22 +1,30 @@
 from abc import ABC, abstractmethod
 import os
+import random
+import time
 import torch
 import numpy as np
 import yaml
 import logging
 from pathlib import Path
 from tqdm import tqdm
-from datetime import datetime
+from datetime import datetime, timedelta
 from omegaconf import OmegaConf
 from hydra.core.hydra_config import HydraConfig
 
 # Import shared utilities
-from olgp.utils import set_seed, get_env_metadata
+from olgp.utils import atomic_save, set_seed, get_env_metadata
 from olgp.metrics import compute_mean_rL2
 from olgp.gpp.config import configure_logger, logger
 from olgp.plot import plot_training_dynamics
 
 class BaselineTrainer(ABC):
+    """Shared training loop. An interrupted run (e.g. a preempted cluster job) continues when its command is repeated.
+
+    Models/best_model.pth   the weights with the lowest validation error: the result of the training
+    Models/last.pth         the full training state, saved every `settings.checkpoint_every_s` seconds to resume from.
+                            Removed once the run is complete, so repeating a finished run trains from scratch.
+    """
     def __init__(self, cfg):
         self.cfg = cfg
         configure_logger(level=logging.DEBUG)
@@ -43,6 +51,9 @@ class BaselineTrainer(ABC):
         self.train_loader = None
         self.val_loader = None
         self.history = []
+        self.best_val_l2 = float('inf')
+        self.patience = 0
+        self.last_path = os.path.join(self.output_dir, "Models", "last.pth")
 
     def setup(self):
         """Orchestrator for setup."""
@@ -56,19 +67,23 @@ class BaselineTrainer(ABC):
     def train(self):
         """Main shared training loop."""
         self.logger.info("--- Starting Training ---")
-        start_time = datetime.now()
+        self.start_time = datetime.now()
         # Reset peak memory to track it
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
             torch.cuda.empty_cache()
 
-        best_val_l2 = float('inf')
-        patience = 0
+        self._resume()
+        last_saved = time.monotonic()
         limit = self.cfg.problem.training.convergence_patience
         epochs = self.cfg.problem.training.N_epochs
 
-        pbar = tqdm(range(epochs), desc="Training", disable=not self.cfg.settings.tqdm)
+        pbar = tqdm(range(len(self.history), epochs), desc="Training", disable=not self.cfg.settings.tqdm)
         for epoch in pbar:
+            if self.patience >= limit:
+                self.logger.info(f"Early stopping at epoch {epoch}")
+                break
+
             epoch_start_time = datetime.now()
             # --- Train Step ---
             self.model.train()
@@ -93,19 +108,20 @@ class BaselineTrainer(ABC):
             self.logger.info(f"Epoch {epoch+1} | Train Loss: {train_metrics['loss']:.4f} | Val L2: {val_metrics['rel_l2']:.4f}")
 
             # --- Checkpointing ---
-            if val_metrics['rel_l2'] < best_val_l2:
-                best_val_l2 = val_metrics['rel_l2']
-                patience = 0
+            if val_metrics['rel_l2'] < self.best_val_l2:
+                self.best_val_l2 = val_metrics['rel_l2']
+                self.patience = 0
                 self._save_checkpoint("best_model.pth")
                 self.logger.info(" | (*) New Best! Saved.")
             else:
-                patience += 1
+                self.patience += 1
 
-            if patience >= limit:
-                self.logger.info(f"Early stopping at epoch {epoch+1}")
-                break
+            if time.monotonic() - last_saved >= self.cfg.settings.checkpoint_every_s:
+                self._save_training_state()
+                last_saved = time.monotonic()
 
-        self._finalize(start_time)
+        self._save_training_state()
+        self._finalize()
 
     def run_epoch(self, loader, is_train):
         """Generic epoch runner."""
@@ -134,10 +150,10 @@ class BaselineTrainer(ABC):
             "rel_l2": total_l2 / len(loader)
         }
 
-    def _finalize(self, start_time):
+    def _finalize(self):
         """Save benchmarks and plots."""
         # Time
-        duration = (datetime.now() - start_time).total_seconds()
+        duration = (datetime.now() - self.start_time).total_seconds()
         avg_epoch_time = sum(h['time_s'] for h in self.history) / len(self.history) if self.history else 0
         # Memory
         max_memory = 0
@@ -197,7 +213,62 @@ class BaselineTrainer(ABC):
             "U_mean": self.scaler_U.mean,
             "U_std": self.scaler_U.std,
         }
-        torch.save(save_dict, os.path.join(self.output_dir, f"Models/{filename}"))
+        atomic_save(save_dict, os.path.join(self.output_dir, f"Models/{filename}"))
+
+    def resume_key(self):
+        """The settings that define the training run. A run only resumes from a training state with the same key."""
+        cfg = OmegaConf.to_container(self.cfg, resolve=True)
+        return {
+            **{name: cfg["problem"][name] for name in ("name", "data", "training", "model")},
+            "ablation": cfg["ablation"],
+            "seed": cfg["settings"]["random_seed"],
+            "dtype": cfg["settings"]["dtype"],
+        }
+
+    def training_state(self):
+        """Everything the next epoch depends on. Restored by load_training_state."""
+        return {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "history": self.history,
+            "best_val_l2": self.best_val_l2,
+            "patience": self.patience,
+            "rng": {
+                "python": random.getstate(),
+                "numpy": np.random.get_state(),
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all(),
+            },
+        }
+
+    def load_training_state(self, state):
+        self.model.load_state_dict(state["model"])
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.scheduler.load_state_dict(state["scheduler"])
+        self.history = state["history"]
+        self.best_val_l2 = state["best_val_l2"]
+        self.patience = state["patience"]
+        random.setstate(state["rng"]["python"])
+        np.random.set_state(state["rng"]["numpy"])
+        torch.set_rng_state(state["rng"]["torch"])
+        torch.cuda.set_rng_state_all(state["rng"]["cuda"])
+
+    def _save_training_state(self):
+        elapsed_s = (datetime.now() - self.start_time).total_seconds()
+        atomic_save({"key": self.resume_key(), "elapsed_s": elapsed_s, **self.training_state()}, self.last_path)
+
+    def _resume(self):
+        """Continue from last.pth, if an earlier attempt of this run left one."""
+        if not os.path.exists(self.last_path):
+            return
+        state = torch.load(self.last_path, map_location="cpu", weights_only=False)
+        if state["key"] != self.resume_key():
+            self.logger.warning(f"Training from scratch: {self.last_path} was written with another configuration")
+            return
+        self.load_training_state(state)
+        self.start_time -= timedelta(seconds=state["elapsed_s"])  # count the training time of the earlier attempts
+        self.logger.info(f"Resuming after epoch {len(self.history)} from {self.last_path}")
 
     def run(self):
         """Full pipeline execution."""
@@ -207,10 +278,15 @@ class BaselineTrainer(ABC):
 
         self.setup()
         self.train()
+        self.save_outputs()
+        os.remove(self.last_path)  # only now: an interruption before this point costs no training
 
         elapsed_minutes = (datetime.now() - start_time).total_seconds() / 60
         self.logger.info(f"[Time] Total Elapsed: {elapsed_minutes:.2f} minutes")
         self.logger.info(f"{'#' * 50}")
+
+    def save_outputs(self):
+        """Further outputs of the trained model (optional)."""
 
     def load_data(self):
         """

@@ -1,3 +1,4 @@
+import os
 import random
 import torch
 import numpy as np
@@ -13,6 +14,11 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+
+def atomic_save(obj, path):
+    """torch.save that never leaves a partly written file at `path`."""
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
 
 def get_env_metadata(cfg: DictConfig):
     return {

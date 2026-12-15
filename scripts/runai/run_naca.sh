@@ -7,6 +7,9 @@
 #   bash scripts/runai/run_naca.sh 3 4             # only seeds 3 and 4 (e.g. to resubmit)
 #   DRY_RUN=1 bash scripts/runai/run_naca.sh       # print the jobs without submitting
 #
+# A preempted job repeats the short steps (about 1 min) when it restarts, and continues the training from its last
+# training state (saved every minute).
+#
 # Outputs: $MY_WORK_DIR/Out/Baselines/transolver/Naca/ablation_standard/{Preprocess,N_500}/seed_<s>/
 # Once all seeds are done, run REEF-GP and the baselines (they load seeds 0-4), see README step 4.
 

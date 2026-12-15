@@ -71,6 +71,7 @@ settings:
   dtype: "float32"
   device: "cuda"
   tqdm: False
+  checkpoint_every_s: 60  # how often the training state is saved; a preempted run continues from it
 
 hydra:
   run:

@@ -9,7 +9,8 @@
 #
 # Only ensemble 0 is trained by default: a judge never sees a backbone, so this one ensemble scores all 5
 # backbones. ENSEMBLE=1, 2, ... trains an independent repetition. Runs that are already finished are not
-# submitted again, so the script can be rerun after a failure or an interruption.
+# submitted again, so the script can be rerun after a failure or an interruption. A preempted run continues from its
+# last training state (saved every minute) when RunAI restarts the job or when it is submitted again.
 #
 # Needs: python olgp/judge/prepare.py hydra.output_subdir=null   (once, on a machine with a GPU)
 #
@@ -44,7 +45,7 @@ MY_CONDA_ENV="reefgp"
 
 ## Resources (per job). Keep one node pool for all jobs, so that the training times are comparable.
 MY_GPU_AMOUNT=1
-MY_CPU_AMOUNT=4
+MY_CPU_AMOUNT=2
 MY_NODE_POOL="a100-40g"
 
 ## Experiment
@@ -83,7 +84,7 @@ for MEMBER in $MEMBERS; do
 	        echo \"conda activated\" && \
 	        cd $MY_WORK_DIR && \
 	        export PYTHONPATH=$MY_WORK_DIR && \
-	        export OMP_NUM_THREADS=4 && \
+	        export OMP_NUM_THREADS=2 && \
 	        pwd && \
 	        $STEPS"
 
@@ -99,7 +100,7 @@ for MEMBER in $MEMBERS; do
 		-i $MY_IMAGE \
 		--gpu $MY_GPU_AMOUNT \
 		--cpu $MY_CPU_AMOUNT \
-		--memory 32G \
+		--memory 8G \
 		--node-pools $MY_NODE_POOL \
 		--allow-privilege-escalation \
 		--pvc cvlab-scratch:/scratch \

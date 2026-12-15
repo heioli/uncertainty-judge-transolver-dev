@@ -41,6 +41,7 @@ COLUMNS = ["method", "config", "target", "ensemble", "score", "members", "calib"
 REFERENCES = ("EnsJudge", "Disagree2", "Const", "REEFGP", "LA")
 SMALLER_ENSEMBLES = (1, 2, 3)  # member counts evaluated next to the full ensemble (score u only)
 SPLITS = ("val", "test")
+THREADS_PER_JOB = 4  # CPU threads of each process with --jobs > 1; PyTorch's default makes the processes compete for the cores
 
 
 def load_results(root, pairing="shared"):
@@ -247,7 +248,7 @@ def main():
     print(f"{len(tasks)} evaluations to run")
     evaluate = functools.partial(evaluate_task, overrides=args.overrides)
     if args.jobs > 1:
-        with multiprocessing.get_context("spawn").Pool(args.jobs) as pool:
+        with multiprocessing.get_context("spawn").Pool(args.jobs, initializer=torch.set_num_threads, initargs=(THREADS_PER_JOB,)) as pool:
             for status in pool.imap_unordered(evaluate, tasks):
                 print(status, flush=True)
     else:

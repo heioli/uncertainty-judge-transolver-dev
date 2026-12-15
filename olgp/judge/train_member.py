@@ -1,13 +1,17 @@
 """
-Trains one member of an ensemble judge: a Transolver of reduced size, data or training length.
+Trains one member of an ensemble judge. The judge method (`judge.method`) sets the architecture:
+
+    ens_transolver   a Transolver of reduced size, data or training length
+    ens_recurrent    a weight-tied Transolver: a cell of blocks that is iterated (olgp/judge/recurrent_transolver.py)
 
     python olgp/judge/train_member.py judge.size=tiny judge.data=all500 judge.epochs=500 judge.member=0
     python olgp/judge/train_member.py -m judge.size=tiny,small judge.epochs=500,100,20 judge.member=0,1,2,3,4
+    python olgp/judge/train_member.py judge.method=ens_recurrent judge.size=h16b2 judge.epochs=20 judge.member=0
 
 The second form (Hydra multirun) trains the runs one after the other. A finished run (one with a predictions.pt)
 is skipped, so a command can be repeated after an interruption.
 
-Output: Out/Judge/<Problem>/runs/ens_transolver/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
+Output: Out/Judge/<Problem>/runs/<method>/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
 """
 import os
 import time
@@ -17,8 +21,10 @@ import torch
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader, Sampler, TensorDataset
 
+from olgp.baselines.transolver.src.testloss import RelativeLpLoss
 from olgp.baselines.transolver.trainer import TransolverTrainer
 from olgp.judge.common import judge_seed, load_dataset, predict, rel_l2_per_sample, split_indices, train_indices
+from olgp.judge.recurrent_transolver import RecurrentTransolver
 from olgp.normalize import StandardScaler
 
 
@@ -99,10 +105,15 @@ class JudgeTrainer(TransolverTrainer):
             "rl2_val": rl2["val"],
             "rl2_test": rl2["test"],
             "train_indices": self.train_indices,
+            **self.extra_meta(),
         }
         torch.save(out, path + ".tmp")
         os.replace(path + ".tmp", path)  # the file appears only when the run is complete
         self.logger.info(f"Judge member saved: rL2 val {rl2['val']:.5f}, test {rl2['test']:.5f} | {path}")
+
+    def extra_meta(self):
+        """Further entries of the saved `meta`, for the trainers of other judge methods."""
+        return {}
 
     @torch.no_grad()
     def latency_ms(self, n_samples=50):
@@ -120,10 +131,71 @@ class JudgeTrainer(TransolverTrainer):
         return 1000 * (time.time() - start) / len(X)
 
 
+class RecurrentJudgeTrainer(JudgeTrainer):
+    """Trains a weight-tied Transolver with a random number of iterations and deep supervision.
+
+    Training step: K is drawn uniformly from `min_iterations`..`iterations` (both in `judge.recurrent`), and the
+    loss is sum_k w_k L(output after iteration k) over k = 1..K, with w_k = k / (1 + ... + K). The start z_0 is
+    zero, or Gaussian noise if `judge.recurrent.z0_std` > 0. Validation and the saved predictions use all
+    `iterations` iterations from z_0 = 0.
+    """
+
+    def _build_model_impl(self):
+        model = self.cfg.problem.model
+        self.model = RecurrentTransolver(
+            in_dim=model.d + model.fun_dim,
+            n_hidden=model.n_hidden,
+            n_blocks=model.n_layers,  # for this method, the size's `n_layers` is the number of blocks in the cell
+            n_head=model.n_heads,
+            slice_num=model.slice_num,
+            n_iterations=self.cfg.judge.recurrent.iterations,
+            out_dim=model.out_dim,
+            mlp_ratio=model.mlp_ratio,
+            act=model.act,
+            dropout=model.dropout,
+        ).to(**self.tkwargs)
+        self.loss_fn = RelativeLpLoss(size_average=False)
+        self.logger.info(f"Initialized recurrent Transolver: {self.model}")
+
+    def compute_step(self, batch, is_train: bool):
+        x, _, y = (tensor.to(self.device) for tensor in batch)
+        if is_train:
+            recurrent = self.cfg.judge.recurrent
+            n_iterations = int(torch.randint(recurrent.min_iterations, recurrent.iterations + 1, ()))
+            outputs = self.model.forward_all(x, n_iterations, z0_std=recurrent.z0_std)
+            weight_sum = n_iterations * (n_iterations + 1) / 2
+            loss = sum(k / weight_sum * self.loss_fn(output, y) for k, output in enumerate(outputs, start=1))
+            loss.backward()
+            if self.cfg.problem.training.max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.problem.training.max_grad_norm)
+            self.optimizer.step()
+            self.scheduler.step()
+            pred = outputs[-1]
+        else:
+            pred = self.model(x, None)
+            loss = self.loss_fn(pred, y)
+        return loss.item(), self.scaler_U.inverse(pred.cpu().detach()), self.scaler_U.inverse(y.cpu().detach())
+
+    @torch.no_grad()
+    def extra_meta(self, batch_size=10):
+        """Test rL2 after each iteration 1..K: shows whether the later iterations improve the prediction."""
+        self.model.eval()
+        X, truth = self.eval_inputs["test"], self.eval_truth["test"]
+        batches = []  # per batch: the outputs of all iterations, [K, batch, P]
+        for i in range(0, len(X), batch_size):
+            x = self.scaler_X.transform(X[i:i + batch_size].to(self.device))
+            batches.append(torch.stack([self.scaler_U.inverse(output).squeeze(-1).cpu() for output in self.model.forward_all(x)]))
+        outputs = torch.cat(batches, dim=1)
+        return {"rl2_test_per_iteration": [rel_l2_per_sample(output, truth).mean().item() for output in outputs]}
+
+
+TRAINERS = {"ens_transolver": JudgeTrainer, "ens_recurrent": RecurrentJudgeTrainer}
+
+
 @hydra.main(version_base=None, config_path="../../configs", config_name="config_judge")
 def main(cfg: DictConfig):
     cfg.settings.random_seed = judge_seed(cfg.judge.ensemble, cfg.judge.member)
-    JudgeTrainer(cfg).run()
+    TRAINERS[cfg.judge.method](cfg).run()
 
 
 if __name__ == "__main__":

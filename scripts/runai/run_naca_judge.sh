@@ -5,6 +5,8 @@
 # All jobs are submitted at once; RunAI starts as many as there are free GPUs in the node pool and queues the
 # rest. A GPU never trains two runs at the same time, so the recorded training times are clean.
 #
+# Jobs are submitted shortest first: by training length (20, 100, 500 epochs), then by size in the order of SIZES.
+#
 # Only ensemble 0 is trained by default: a judge never sees a backbone, so this one ensemble scores all 5
 # backbones. ENSEMBLE=1, 2, ... trains an independent repetition. Runs that are already finished are not
 # submitted again, so the script can be rerun after a failure or an interruption.
@@ -12,16 +14,19 @@
 # Needs: python olgp/judge/prepare.py hydra.output_subdir=null   (once, on a machine with a GPU)
 #
 # Usage (from anywhere):
-#   bash scripts/runai/run_naca_judge.sh                             # tiny and small judges: 90 jobs
+#   bash scripts/runai/run_naca_judge.sh                             # plain Transolvers, tiny and small: 90 jobs
+#   METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh        # weight-tied Transolvers, 12 sizes: 180 jobs
 #   SIZES="full" bash scripts/runai/run_naca_judge.sh                # full-size judges: 45 jobs
 #   SIZES="tiny" DATAS="all500" EPOCHS="500" bash scripts/runai/run_naca_judge.sh   # a part: 5 jobs
 #   DATAS="pool500 pool1500" EPOCHS="500" bash scripts/runai/run_naca_judge.sh      # the extra-data settings
 #   DRY_RUN=1 bash scripts/runai/run_naca_judge.sh                   # print the jobs without submitting
 #
 # Training time of one job on an A100 at 500 / 100 / 20 epochs:
-#   tiny 10 / 2 / 0.4 min, small 19 / 4 / 0.8 min, full 36 / 7 / 1.5 min.
+#   ens_transolver: tiny 10 / 2 / 0.4 min, small 19 / 4 / 0.8 min, full 36 / 7 / 1.5 min.
+#   ens_recurrent:  b1 21 / 4 / 0.8 min, b2 35 / 7 / 1.4 min, b4 71 / 14 / 3 min, b8 138 / 28 / 6 min for every width
+#                   (b2 measured over 100 epochs, the others scaled from shorter runs); all 180 jobs: about 82 GPU-hours.
 #
-# Outputs: $MY_WORK_DIR/Out/Judge/Naca/runs/ens_transolver/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
+# Outputs: $MY_WORK_DIR/Out/Judge/Naca/runs/<method>/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
 # Afterwards, on a machine with a GPU:
 #   python -m olgp.judge.evaluate --jobs 4 && python -m olgp.judge.report && python -m olgp.judge.plot_fields
 
@@ -39,30 +44,39 @@ MY_CONDA_ENV="reefgp"
 
 ## Resources (per job). Keep one node pool for all jobs, so that the training times are comparable.
 MY_GPU_AMOUNT=1
-MY_CPU_AMOUNT=16
+MY_CPU_AMOUNT=4
 MY_NODE_POOL="a100-40g"
 
 ## Experiment
 PROBLEM="transolver/naca"
-SIZES=${SIZES:-"tiny small"}
-DATAS=${DATAS:-"all500 rand125 central125"}
-EPOCHS=${EPOCHS:-"500 100 20"}
+METHOD=${METHOD:-"ens_transolver"}  # ens_transolver: plain Transolvers | ens_recurrent: weight-tied Transolvers
+if [ "$METHOD" = "ens_recurrent" ]; then
+	# h<width>b<blocks in the cell>, ordered by training time (it grows with the number of blocks)
+	DEFAULT_SIZES="h16b1 h32b1 h64b1 h16b2 h32b2 h64b2 h16b4 h32b4 h64b4 h16b8 h32b8 h64b8"
+	DEFAULT_DATAS="all500"
+else
+	DEFAULT_SIZES="tiny small"
+	DEFAULT_DATAS="all500 rand125 central125"
+fi
+SIZES=${SIZES:-$DEFAULT_SIZES}
+DATAS=${DATAS:-$DEFAULT_DATAS}
+EPOCHS=${EPOCHS:-"20 100 500"}
 MEMBERS=${MEMBERS:-"0 1 2 3 4"}
 ENSEMBLE=${ENSEMBLE:-0}
 
 runai_project="cvlab-$CLUSTER_USER"
 
+for EPOCH in $EPOCHS; do
 for SIZE in $SIZES; do
 for DATA in $DATAS; do
-for EPOCH in $EPOCHS; do
 for MEMBER in $MEMBERS; do
-	RUN_DIR="$MY_WORK_DIR/Out/Judge/Naca/runs/ens_transolver/${SIZE}__${DATA}__ep${EPOCH}/ensemble_$ENSEMBLE/member_$MEMBER"
+	RUN_DIR="$MY_WORK_DIR/Out/Judge/Naca/runs/$METHOD/${SIZE}__${DATA}__ep${EPOCH}/ensemble_$ENSEMBLE/member_$MEMBER"
 	if [ -f "$RUN_DIR/predictions.pt" ]; then
-		echo "Finished, not submitted: $SIZE $DATA ep$EPOCH member $MEMBER"
+		echo "Finished, not submitted: $METHOD $SIZE $DATA ep$EPOCH member $MEMBER"
 		continue
 	fi
 
-	STEPS="python3 olgp/judge/train_member.py judge.size=$SIZE judge.data=$DATA judge.epochs=$EPOCH judge.ensemble=$ENSEMBLE judge.member=$MEMBER problem=$PROBLEM"
+	STEPS="python3 olgp/judge/train_member.py judge.method=$METHOD judge.size=$SIZE judge.data=$DATA judge.epochs=$EPOCH judge.ensemble=$ENSEMBLE judge.member=$MEMBER problem=$PROBLEM"
 
 	MY_CMD="source $MY_HOME/miniforge3/etc/profile.d/conda.sh && \
 	        conda activate $MY_CONDA_ENV && \
@@ -75,7 +89,7 @@ for MEMBER in $MEMBERS; do
 
 	arg_job_name="$CLUSTER_USER-naca-judge-$SIZE-$DATA-ep$EPOCH-e$ENSEMBLE-m$MEMBER"  ### JOB NAME (lowercase, unique) ###
 
-	echo "Job [$arg_job_name] gpu $MY_GPU_AMOUNT, size $SIZE, data $DATA, epochs $EPOCH, ensemble $ENSEMBLE, member $MEMBER"
+	echo "Job [$arg_job_name] gpu $MY_GPU_AMOUNT, method $METHOD, size $SIZE, data $DATA, epochs $EPOCH, ensemble $ENSEMBLE, member $MEMBER"
 	if [ -n "$DRY_RUN" ]; then
 		echo "  $MY_CMD" | tr -s ' \t'
 		continue

@@ -132,7 +132,7 @@ Methods that were not run are skipped. Everything is saved to `./Out/Baselines/t
 
 ## Judge benchmark
 
-A judge is a small model trained on the same task as the backbone and used only to score the backbone's errors. For a backbone prediction `f`, a judge with mean `g` and standard deviation `sigma_g` gives the score `u = sqrt((f - g)^2 + sigma_g^2)` at every mesh point. The predictive distribution is `N(f, u^2)`, or `N(f, a^2 u^2 + b^2)` with `a`, `b` fitted on the validation split. The baseline judge is an ensemble of 5 small Transolvers (`ens_transolver`). Everything is evaluated on the pretrained backbones of seeds 0–4 (the targets), so the backbones of step 3 and, for the reference rows, the UQ methods of step 4 must exist.
+A judge is a small model trained on the same task as the backbone and used only to score the backbone's errors. For a backbone prediction `f`, a judge with mean `g` and standard deviation `sigma_g` gives the score `u = sqrt((f - g)^2 + sigma_g^2)` at every mesh point. The predictive distribution is `N(f, u^2)`, or `N(f, a^2 u^2 + b^2)` with `a`, `b` fitted on the validation split. The baseline judge is an ensemble of 5 small Transolvers (`ens_transolver`); a second judge is an ensemble of 5 weight-tied Transolvers (`ens_recurrent`, see below). Everything is evaluated on the pretrained backbones of seeds 0–4 (the targets), so the backbones of step 3 and, for the reference rows, the UQ methods of step 4 must exist.
 
 ```bash
 export PYTHONPATH=.
@@ -151,6 +151,7 @@ The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other;
 | `common.py` | Configs, folders, data splits, prediction |
 | `prepare.py` | Stores what the judges are compared against |
 | `train_member.py` | Trains one judge member |
+| `recurrent_transolver.py` | The weight-tied Transolver of the `ens_recurrent` judges |
 | `metrics.py` | Judge scores, calibration, metrics |
 | `evaluate.py` | Evaluates stored judges and reference methods into `eval/results_long.csv` |
 | `report.py`, `export_headline.py` | Tables and figures |
@@ -165,6 +166,23 @@ The grid varies three settings of the judge, defined in `configs/config_judge.ya
 | `judge.epochs` | `500`, `100`, `20`. One epoch is always `N_train` samples (125 steps on NACA), so a judge trained on a subset gets the same number of updates |
 
 A judge is trained without any backbone, so each configuration has one ensemble of 5 members (training seeds 1000–1004) that scores all 5 targets. The mean ± std over the targets therefore shows the variation between backbones, not that of retraining the judge. To measure the latter, train independent repetitions (`judge.ensemble=1,2,3,4`, seeds `1000 + 5 * ensemble + member`) and pass `--pairing own` to `evaluate.py`, `report.py` and `export_headline.py`: target `s` is then scored by repetition `s`.
+
+**Weight-tied judges (`ens_recurrent`).** The model is a Transolver whose blocks form one cell that is applied repeatedly: with the features `c = encoder(x)`, the state follows `z_{k+1} = cell(W [z_k, c] + b)` and the output is `head(z_K)`. A training step draws `K` uniformly from 3–5, starts from `z_0 = 0`, and sums the loss over the outputs of iterations 1 to `K` with weights proportional to `k`; validation and deployment use `K = 5`. Optimizer, loss, data and seeds are those of `ens_transolver`. The sizes are named `h<width>b<blocks in the cell>`:
+
+| Width | `b1` | `b2` | `b4` | `b8` |
+|-------|------|------|------|------|
+| `h16` | 2,773 | 4,329 | 7,441 | 13,665 |
+| `h32` | 10,373 | 16,265 | 28,049 | 51,617 |
+| `h64` | 39,525 | 61,897 | 106,641 | 196,129 |
+
+`h16b2` has the blocks of `tiny` and `h32b4` those of `small`; the extra parameters are the layer `W`. The 12 sizes are trained on `all500` for 20, 100 and 500 epochs:
+
+```bash
+python olgp/judge/train_member.py -m judge.method=ens_recurrent judge.size=h16b1,h16b2,h16b4,h16b8 judge.epochs=20,100,500 judge.member=0,1,2,3,4
+METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh   # all 12 sizes on the cluster: 180 jobs, the shortest first
+```
+
+`report.py` then also writes `report/comparison/`: all judge methods in one figure, with one panel per training length.
 
 `evaluate.py` reports the metrics of step 5, ranking metrics of the score against the backbone's error (Spearman correlation and AURC, per mesh point and per test sample), all of them also per geometry-novelty quartile, and the training and evaluation cost. Reference rows on the same targets: REEF-GP and LUNO-LA (stored predictions), `EnsJudge` (the other 4 backbones scored like a judge), `Disagree2` (disagreement with one other backbone) and `Const` (one standard deviation for all points, fitted on validation).
 

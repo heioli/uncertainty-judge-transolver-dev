@@ -4,7 +4,8 @@ Checks of the judge benchmark's evaluation code. Run after prepare.py:
     python -m olgp.judge.selfcheck
 
 1. Synthetic checks of the ranking metrics, the calibration and the training sampler.
-2. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
+2. Checks of the weight-tied Transolver (the model of the ens_recurrent judges).
+3. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
    the Deep Ensemble and for REEF-GP (skipped if those results do not exist).
 """
 import os
@@ -15,6 +16,7 @@ import yaml
 
 from olgp.judge.common import TARGETS, backbone_dir, judge_root, load_cfg, load_targets
 from olgp.judge.metrics import PROBABILISTIC, aurc_and_normalized, energy_score, ensemble_moments, fit_variance_calibration, probabilistic_metrics, ranking_metrics
+from olgp.judge.recurrent_transolver import RecurrentTransolver
 from olgp.judge.train_member import CyclingSampler
 
 
@@ -51,6 +53,31 @@ def synthetic_checks():
         counts = np.bincount(np.concatenate(epochs), minlength=n)
         check(f"sampler, {n} samples: 500 draws per epoch, every sample used equally often",
               all(len(epoch) == 500 for epoch in epochs) and counts.max() == counts.min(), f"({counts.min()} times each)")
+
+
+def recurrent_checks():
+    cfg = load_cfg()
+    sizes, iterations = cfg.judge.sizes, cfg.judge.recurrent.iterations
+
+    def build(size):
+        return RecurrentTransolver(in_dim=2, n_hidden=sizes[size].n_hidden, n_blocks=sizes[size].n_layers, n_head=sizes[size].n_heads,
+                                   slice_num=sizes[size].slice_num, n_iterations=iterations)
+
+    for size, expected in (("h16b2", 4329), ("h32b4", 28049)):
+        params = sum(p.numel() for p in build(size).parameters())
+        check(f"recurrent {size} has {expected:,} parameters", params == expected, f"({params:,})")
+
+    torch.manual_seed(0)
+    model, x = build("h16b2").eval(), torch.randn(2, 50, 2)
+    with torch.no_grad():
+        outputs = model.forward_all(x)
+        check(f"recurrent forward is the output of iteration {iterations}", len(outputs) == iterations and torch.equal(model(x, None), outputs[-1]))
+        check("recurrent forward is deterministic from z_0 = 0", torch.equal(model(x, None), model(x, None)))
+        check("a random start changes the output", not torch.equal(model.forward_all(x, z0_std=0.1)[-1], outputs[-1]))
+
+    sum(output.square().mean() for output in model.train().forward_all(x, n_iterations=3, z0_std=0.1)).backward()
+    check("a deep-supervised training step gives a finite gradient for every parameter",
+          all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()))
 
 
 def reproduction_checks():
@@ -92,5 +119,6 @@ def reproduction_checks():
 
 if __name__ == "__main__":
     synthetic_checks()
+    recurrent_checks()
     reproduction_checks()
     print("All checks passed.")

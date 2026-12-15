@@ -6,6 +6,8 @@ Outputs, under Out/Judge/<Problem>/report/:
     ablation_table.md                 every judge configuration
     <method>/params_<metric>.png      metric against the number of parameters, one panel per data setting
     <method>/time_<metric>.png        metric against the training time
+    comparison/params_<metric>.png    all judge methods in one figure, one panel per training length (data all500)
+    comparison/time_<metric>.png
 
 Usage:
     python olgp/judge/report.py                                   # judges with all500 / ep500 in the main table
@@ -63,6 +65,13 @@ COST_AXES = {
 }
 EPOCH_COLORS = {500: "#257de0", 100: "#f47230", 20: "#00b894"}  # a training length keeps its color in every figure
 SIZE_MARKERS = {"full": "o", "small": "s", "tiny": "^"}
+# Weight-tied judges have sizes h<width>b<blocks>. A width keeps its color and line style in every figure, and the
+# marker shows the number of blocks in the cell: the same shapes as the plain Transolvers with 2, 4 and 8 layers
+# (tiny, small, full).
+WIDTH_COLORS = {16: "#257de0", 32: "#f47230", 64: "#00b894"}
+WIDTH_LINESTYLES = {16: ":", 32: "--", 64: "-"}
+BLOCK_MARKERS = {1: "p", 2: "^", 4: "s", 8: "o"}
+COMPARISON_DATA = "all500"  # judge data setting of the comparison figures
 TEXT, GRAY, GRID = "#191919", "#666666", "#e6e6e6"
 
 
@@ -86,11 +95,14 @@ def get(summary, method, config, metric, score="-", calib="-"):
 
 
 def judge_runs(summary):
-    """One row per evaluated judge configuration: method, config, size, data, epochs."""
+    """One row per evaluated judge configuration: method, config, size, data, epochs, and for the weight-tied sizes
+    h<width>b<blocks> the width and the number of blocks (NaN for the other sizes)."""
     runs = summary.index.to_frame(index=False)[["method", "config"]].drop_duplicates()
     runs = runs[~runs.method.isin(REFERENCES)]
     parts = runs.config.str.split("__", expand=True).reindex(columns=range(3))
-    return runs.assign(size=parts[0], data=parts[1], epochs=pd.to_numeric(parts[2].str[2:]))
+    runs = runs.assign(size=parts[0], data=parts[1], epochs=pd.to_numeric(parts[2].str[2:]))
+    weight_tied = runs["size"].str.extract(r"^h(?P<width>\d+)b(?P<blocks>\d+)$").astype(float)
+    return runs.assign(width=weight_tied.width, blocks=weight_tied.blocks)
 
 
 # ==========================================
@@ -166,7 +178,7 @@ def to_latex(header, rows):
 # ==========================================
 # Figures
 # ==========================================
-def figure_caption(problem, metric, cost_axis, pairing, n_targets):
+def figure_caption(problem, metric, cost_axis, pairing, n_targets, judge_lines):
     """A few short lines, one topic each: setting, error bars, metric, scores, cost axis."""
     calib, _, meaning = FIGURES[metric]
     calibration = " · variance a²·score² + b², (a, b) fit on validation" if calib == "cal" else ""
@@ -175,33 +187,61 @@ def figure_caption(problem, metric, cost_axis, pairing, n_targets):
         f"{problem} test set · every method scores the prediction of a pretrained Transolver backbone",
         f"Points: mean over {n_targets} backbones · bars: std ({spread})",
         f"Metric: {meaning}{calibration}",
-        r"Judge score: $u=\sqrt{(f-\bar{g})^2+\sigma_g^2}$ (colored lines)",
+        r"Judge score: $u=\sqrt{(f-\bar{g})^2+\sigma_g^2}$ " + f"({judge_lines})",
         "Gray: Ensemble judge = other 4 backbones as g · Disagreement = |f − f'| · REEF-GP, LUNO-LA: own std",
         COST_AXES[cost_axis][2],
     ]
 
 
-def draw_panel(ax, summary, runs, metric, cost):
-    """One panel: the judge configurations in `runs` as one line per training length, and the reference methods in gray."""
+def panel_figure(n_panels, caption_lines):
+    """An empty figure: n_panels panels in a row, a margin for the legend on the right, the caption below.
+
+    Returns the figure, its axes and the anchor of the legend (figure coordinates).
+    """
+    # Layout in inches: panels of fixed size
+    panel_w, panel_h, gap, left, right, top = 3.1, 2.6, 0.15, 0.8, 2.7, 0.4
+    width = left + n_panels * panel_w + (n_panels - 1) * gap + right
+    # Each topic on its own line(s); continuation lines indented. Lines with math are not wrapped: their source is longer than they render
+    chars = int(18.5 * (width - left - 0.2))  # about 18.5 characters per inch at 7.5 pt
+    caption = [part for line in caption_lines for part in ([line] if "$" in line else textwrap.wrap(line, chars, subsequent_indent="    "))]
+    bottom = 0.65 + 0.15 * len(caption)
+    height = bottom + panel_h + top
+
+    fig, axes = plt.subplots(1, n_panels, figsize=(width, height), sharey=True, squeeze=False, facecolor="white")
+    fig.subplots_adjust(left=left / width, right=1 - right / width, top=1 - top / height, bottom=bottom / height, wspace=gap / panel_w)
+    fig.text(left / width, 0.1 / height, "\n".join(caption), fontsize=7.5, color=GRAY, va="bottom", ha="left", linespacing=1.4)
+    for ax in axes[0]:
+        ax.grid(True, color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.spines[["left", "bottom"]].set_color(GRID)
+        ax.tick_params(colors=GRAY, labelsize=8)
+    return fig, axes[0], (1 - (right - 0.15) / width, 1 - top / height)
+
+
+def marker_of(run):
+    """Marker of a judge configuration: its number of blocks if it is weight-tied, else its size."""
+    return SIZE_MARKERS.get(run.size, "o") if np.isnan(run.blocks) else BLOCK_MARKERS.get(int(run.blocks), "o")
+
+
+def draw_line(ax, summary, runs, metric, cost, color, linestyle="-"):
+    """The judge configurations in `runs` as one line, ordered by their cost."""
     calib = FIGURES[metric][0]
-    ax.grid(True, color=GRID, linewidth=0.8)
-    ax.set_axisbelow(True)
-    ax.spines[["top", "right"]].set_visible(False)
-    ax.spines[["left", "bottom"]].set_color(GRID)
-    ax.tick_params(colors=GRAY, labelsize=8)
+    points = []  # (x, y, std of y, marker)
+    for run in runs.itertuples():
+        x, y = get(summary, run.method, run.config, cost), get(summary, run.method, run.config, metric, "u", calib)
+        if x is not None and y is not None:
+            points.append((x["mean"], y["mean"], y["std"], marker_of(run)))
+    points.sort()
+    ax.errorbar([p[0] for p in points], [p[1] for p in points], yerr=[p[2] for p in points], color=color, linestyle=linestyle,
+                linewidth=2, capsize=2.5, elinewidth=1, zorder=3)
+    for x, y, _, marker in points:
+        ax.plot([x], [y], marker=marker, color=color, markersize=7, markeredgecolor="white", markeredgewidth=1.5, zorder=4)
 
-    for epochs, runs_of_length in runs.groupby("epochs"):
-        color = EPOCH_COLORS.get(epochs, GRAY)
-        points = []  # (x, y, std of y, size)
-        for run in runs_of_length.itertuples():
-            x, y = get(summary, run.method, run.config, cost), get(summary, run.method, run.config, metric, "u", calib)
-            if x is not None and y is not None:
-                points.append((x["mean"], y["mean"], y["std"], run.size))
-        points.sort()
-        ax.errorbar([p[0] for p in points], [p[1] for p in points], yerr=[p[2] for p in points], color=color, linewidth=2, capsize=2.5, elinewidth=1, zorder=3)
-        for x, y, _, size in points:
-            ax.plot([x], [y], marker=SIZE_MARKERS.get(size, "o"), color=color, markersize=7, markeredgecolor="white", markeredgewidth=1.5, zorder=4)
 
+def draw_references(ax, summary, metric, cost):
+    """The reference methods in gray: a point at their cost, or a horizontal line if they have none."""
+    calib = FIGURES[metric][0]
     for method, (_, score, marker) in REFERENCES.items():
         x, y = get(summary, method, "-", cost), get(summary, method, "-", metric, score, calib)
         if y is None or np.isnan(y["mean"]):
@@ -211,49 +251,89 @@ def draw_panel(ax, summary, runs, metric, cost):
         else:
             ax.errorbar([x["mean"]], [y["mean"]], yerr=[y["std"]], color=GRAY, marker=marker, markersize=11 if marker == "*" else 7.5,
                         markeredgecolor="white", markeredgewidth=1.2, capsize=2.5, elinewidth=1, zorder=5)
-    ax.set_xscale("log")  # after drawing, so that the limits follow the data
 
 
-def figure_legend(fig, runs, anchor):
-    """Legend in the right margin: training lengths (color), judge sizes (marker shape) and reference methods (gray)."""
-    handles = [Line2D([], [], color=EPOCH_COLORS.get(epochs, GRAY), linewidth=2, label=f"Judge, {epochs} epochs") for epochs in sorted(runs.epochs.unique(), reverse=True)]
-    handles += [Line2D([], [], color=TEXT, marker=marker, linestyle="none", markersize=6.5, label=f"Judge size: {size}")
-                for size, marker in SIZE_MARKERS.items() if size in set(runs["size"])]
+def marker_handles(runs):
+    """Legend entries of the markers that occur in `runs`."""
+    entry = lambda marker, label: Line2D([], [], color=TEXT, marker=marker, linestyle="none", markersize=6.5, label=label)
+    handles = [entry(marker, f"Judge size: {size}") for size, marker in SIZE_MARKERS.items() if size in set(runs["size"])]
+    handles += [entry(marker, f"Weight-tied: {blocks} block{'s' if blocks > 1 else ''} in the cell")
+                for blocks, marker in BLOCK_MARKERS.items() if blocks in set(runs.blocks)]
+    return handles
+
+
+def reference_handles():
+    handles = []
     for label, _, marker in REFERENCES.values():
         if marker is None:
             handles.append(Line2D([], [], color=GRAY, linewidth=1.5, linestyle=(0, (6, 4)), label=label))
         else:
             handles.append(Line2D([], [], color=GRAY, marker=marker, linestyle="none", markersize=10 if marker == "*" else 7, label=label))
-    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=anchor, frameon=False, fontsize=8)
+    return handles
 
 
-def ablation_figure(summary, runs, metric, cost_axis, out_path, problem, pairing):
-    """Metric against the cost of the method, one panel per judge data setting."""
-    cost, x_label, _ = COST_AXES[cost_axis]
-    datas = sorted(runs.data.unique(), key=lambda data: (not data.startswith("all"), data))
-    n_targets = int(get(summary, "EnsJudge", "-", "nll", "u", "raw")["n"])
-
-    # Layout in inches: panels of fixed size, the legend in the right margin, the caption below
-    panel_w, panel_h, gap, left, right, top = 3.1, 2.6, 0.15, 0.8, 2.7, 0.4
-    width = left + len(datas) * panel_w + (len(datas) - 1) * gap + right
-    # Each topic on its own line(s); continuation lines indented. Lines with math are not wrapped: their source is longer than they render
-    chars = int(18.5 * (width - left - 0.2))  # about 18.5 characters per inch at 7.5 pt
-    caption = [part for line in figure_caption(problem, metric, cost_axis, pairing, n_targets)
-               for part in ([line] if "$" in line else textwrap.wrap(line, chars, subsequent_indent="    "))]
-    bottom = 0.65 + 0.15 * len(caption)
-    height = bottom + panel_h + top
-
-    fig, axes = plt.subplots(1, len(datas), figsize=(width, height), sharey=True, squeeze=False, facecolor="white")
-    fig.subplots_adjust(left=left / width, right=1 - right / width, top=1 - top / height, bottom=bottom / height, wspace=gap / panel_w)
-    for ax, data in zip(axes[0], datas):
-        draw_panel(ax, summary, runs[runs.data == data], metric, cost)
-        ax.set_title(f"Judge data: {data}" + (" (extra data)" if data.startswith("pool") else ""), fontsize=9, color=TEXT, loc="left")
-        ax.set_xlabel(x_label, fontsize=8.5, color=TEXT)
-    axes[0][0].set_ylabel(FIGURES[metric][1], fontsize=8.5, color=TEXT)
-    figure_legend(fig, runs, anchor=(1 - (right - 0.15) / width, 1 - top / height))
-    fig.text(left / width, 0.1 / height, "\n".join(caption), fontsize=7.5, color=GRAY, va="bottom", ha="left", linespacing=1.4)
+def finish_figure(fig, axes, titles, metric, cost_axis, legend_handles, legend_anchor, out_path):
+    """Titles, axis labels, logarithmic cost axis and the legend; saves and closes the figure."""
+    for ax, title in zip(axes, titles):
+        ax.set_xscale("log")  # after drawing, so that the limits follow the data
+        ax.set_title(title, fontsize=9, color=TEXT, loc="left")
+        ax.set_xlabel(COST_AXES[cost_axis][1], fontsize=8.5, color=TEXT)
+    axes[0].set_ylabel(FIGURES[metric][1], fontsize=8.5, color=TEXT)
+    fig.legend(handles=legend_handles, loc="upper left", bbox_to_anchor=legend_anchor, frameon=False, fontsize=8)
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
+
+
+def ablation_figure(summary, runs, metric, cost_axis, out_path, problem, pairing, n_targets):
+    """One judge method: metric against the cost of the method, one panel per judge data setting.
+
+    A training length has one color. Weight-tied judges have one line per width, the other judges one line.
+    """
+    cost = COST_AXES[cost_axis][0]
+    datas = sorted(runs.data.unique(), key=lambda data: (not data.startswith("all"), data))
+    widths = sorted(runs.width.dropna().unique())
+    caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "colored lines")
+    fig, axes, legend_anchor = panel_figure(len(datas), caption)
+
+    for ax, data in zip(axes, datas):
+        for (epochs, width), runs_of_line in runs[runs.data == data].groupby(["epochs", "width"], dropna=False):
+            draw_line(ax, summary, runs_of_line, metric, cost, EPOCH_COLORS.get(epochs, GRAY), WIDTH_LINESTYLES.get(width, "-"))
+        draw_references(ax, summary, metric, cost)
+
+    handles = [Line2D([], [], color=EPOCH_COLORS.get(epochs, GRAY), linewidth=2, label=f"Judge, {epochs} epochs")
+               for epochs in sorted(runs.epochs.unique(), reverse=True)]
+    handles += [Line2D([], [], color=TEXT, linewidth=2, linestyle=WIDTH_LINESTYLES.get(width, "-"), label=f"Width {width:.0f}") for width in widths]
+    handles += marker_handles(runs) + reference_handles()
+    titles = [f"Judge data: {data}" + (" (extra data)" if data.startswith("pool") else "") for data in datas]
+    finish_figure(fig, axes, titles, metric, cost_axis, handles, legend_anchor, out_path)
+
+
+def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairing, n_targets, iterations):
+    """All judge methods on the data setting COMPARISON_DATA: metric against the cost, one panel per training length.
+
+    Weight-tied judges have one colored line per width, every other judge method one black line.
+    """
+    cost = COST_AXES[cost_axis][0]
+    runs = runs[runs.data == COMPARISON_DATA]
+    lengths = sorted(runs.epochs.unique())
+    lines = runs[["method", "width"]].drop_duplicates().sort_values(["method", "width"], na_position="first")
+    color_of = lambda width: WIDTH_COLORS.get(width, TEXT)
+    judge_lines = (f"black: plain Transolvers · colored: weight-tied Transolvers, a cell of blocks iterated {iterations} times, "
+                   "one line per width; a marker is a number of distinct blocks (tiny has 2, small 4)")
+    caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "black and colored lines")
+    caption.insert(4, "Judges: " + judge_lines + f" · judge data: {COMPARISON_DATA}")
+    fig, axes, legend_anchor = panel_figure(len(lengths), caption)
+
+    for ax, epochs in zip(axes, lengths):
+        for line in lines.itertuples():
+            same_width = runs.width.isna() if np.isnan(line.width) else runs.width == line.width
+            draw_line(ax, summary, runs[(runs.epochs == epochs) & (runs.method == line.method) & same_width], metric, cost, color_of(line.width))
+        draw_references(ax, summary, metric, cost)
+
+    handles = [Line2D([], [], color=color_of(line.width), linewidth=2,
+                      label=line.method + ("" if np.isnan(line.width) else f", width {line.width:.0f}")) for line in lines.itertuples()]
+    handles += marker_handles(runs) + reference_handles()
+    finish_figure(fig, axes, [f"Judges trained for {epochs} epochs" for epochs in lengths], metric, cost_axis, handles, legend_anchor, out_path)
 
 
 # ==========================================
@@ -282,12 +362,18 @@ def main():
             file.write(text + "\n")
     print(tables["main_table.md"] + "\n\n" + tables["ablation_table.md"])
 
+    n_targets = int(get(summary, "EnsJudge", "-", "nll", "u", "raw")["n"])
+    figures = [(metric, cost_axis) for metric in FIGURES for cost_axis in COST_AXES]
     for method, runs_of_method in runs.groupby("method"):
         os.makedirs(os.path.join(out_dir, method), exist_ok=True)
-        for metric in FIGURES:
-            for cost_axis in COST_AXES:
-                out_path = os.path.join(out_dir, method, f"{cost_axis}_{metric}.png")
-                ablation_figure(summary, runs_of_method, metric, cost_axis, out_path, cfg.problem.name, args.pairing)
+        for metric, cost_axis in figures:
+            out_path = os.path.join(out_dir, method, f"{cost_axis}_{metric}.png")
+            ablation_figure(summary, runs_of_method, metric, cost_axis, out_path, cfg.problem.name, args.pairing, n_targets)
+    if runs.method.nunique() > 1:
+        os.makedirs(os.path.join(out_dir, "comparison"), exist_ok=True)
+        for metric, cost_axis in figures:
+            out_path = os.path.join(out_dir, "comparison", f"{cost_axis}_{metric}.png")
+            comparison_figure(summary, runs, metric, cost_axis, out_path, cfg.problem.name, args.pairing, n_targets, cfg.judge.recurrent.iterations)
     print(f"\nTables and figures saved to: {out_dir}")
 
 

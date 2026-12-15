@@ -1,4 +1,4 @@
-# Judge benchmark: a small Transolver, trained on the backbone's task, that scores a frozen backbone.
+# Judge benchmark: a small model, trained on the backbone's task, that scores a frozen backbone.
 # One run of olgp/judge/train_member.py trains one ensemble member; olgp/judge/evaluate.py combines them.
 defaults:
   - machine: local
@@ -7,7 +7,7 @@ defaults:
   - _self_
 
 judge:
-  method: "ens_transolver"
+  method: "ens_transolver"  # "ens_transolver": plain Transolvers | "ens_recurrent": weight-tied Transolvers
   size: "tiny"    # a key of `sizes`
   data: "all500"  # a key of `datas`
   epochs: 500     # one epoch is always N_train samples (125 steps on NACA), whatever the size of the judge's data
@@ -18,12 +18,32 @@ judge:
     full:  {n_layers: 8, n_hidden: 128, n_heads: 8, slice_num: 64}  # the backbone's architecture, 713,665 parameters
     small: {n_layers: 4, n_hidden: 32, n_heads: 4, slice_num: 32}   # 25,969 parameters
     tiny:  {n_layers: 2, n_hidden: 16, n_heads: 4, slice_num: 16}   # 3,801 parameters
+    # Sizes of the weight-tied judges (ens_recurrent), h<width>b<blocks>: `n_layers` is the number of blocks in the
+    # cell that is iterated. h16b2 has the blocks of `tiny`, h32b4 those of `small`.
+    h16b1: {n_layers: 1, n_hidden: 16, n_heads: 4, slice_num: 16}   # 2,773 parameters
+    h16b2: {n_layers: 2, n_hidden: 16, n_heads: 4, slice_num: 16}   # 4,329
+    h16b4: {n_layers: 4, n_hidden: 16, n_heads: 4, slice_num: 16}   # 7,441
+    h16b8: {n_layers: 8, n_hidden: 16, n_heads: 4, slice_num: 16}   # 13,665
+    h32b1: {n_layers: 1, n_hidden: 32, n_heads: 4, slice_num: 32}   # 10,373
+    h32b2: {n_layers: 2, n_hidden: 32, n_heads: 4, slice_num: 32}   # 16,265
+    h32b4: {n_layers: 4, n_hidden: 32, n_heads: 4, slice_num: 32}   # 28,049
+    h32b8: {n_layers: 8, n_hidden: 32, n_heads: 4, slice_num: 32}   # 51,617
+    h64b1: {n_layers: 1, n_hidden: 64, n_heads: 4, slice_num: 32}   # 39,525
+    h64b2: {n_layers: 2, n_hidden: 64, n_heads: 4, slice_num: 32}   # 61,897
+    h64b4: {n_layers: 4, n_hidden: 64, n_heads: 4, slice_num: 32}   # 106,641
+    h64b8: {n_layers: 8, n_hidden: 64, n_heads: 4, slice_num: 32}   # 196,129
   datas:
     all500:     {kind: "all", n: null}     # the backbone's training samples
     rand125:    {kind: "random", n: 125}   # a random subset of them
     central125: {kind: "central", n: 125}  # the training geometries with the lowest mean MMD to the others
     pool500:    {kind: "pool", n: 500}     # extra data: samples that no training, validation or test split uses
     pool1500:   {kind: "pool", n: 1500}
+
+  # Weight-tied judges only (ens_recurrent)
+  recurrent:
+    iterations: 5      # K of validation and deployment
+    min_iterations: 3  # a training step draws K uniformly from min_iterations..iterations
+    z0_std: 0.0        # standard deviation of a random start z_0 in training (0: start at zero, as in validation and deployment)
 
 # The judge is trained with the backbone's trainer, so its size and length replace the backbone's values
 problem:

@@ -22,6 +22,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, Sampler, TensorDataset
 
+from olgp.baselines.transolver.src.model_dict import get_model
 from olgp.baselines.transolver.src.testloss import RelativeLpLoss
 from olgp.baselines.transolver.trainer import TransolverTrainer
 from olgp.judge.common import judge_seed, load_dataset, predict, rel_l2_per_sample, split_indices, train_indices
@@ -52,8 +53,45 @@ class CyclingSampler(Sampler):
         return self.per_epoch
 
 
+def build_model(cfg):
+    """The untrained network of a judge member, on the CPU: a weight-tied or a plain Transolver of size `cfg.problem.model`."""
+    model = cfg.problem.model
+    if cfg.judge.method == "ens_recurrent":
+        return RecurrentTransolver(
+            in_dim=model.d + model.fun_dim,
+            n_hidden=model.n_hidden,
+            n_blocks=model.n_layers,  # for this method, the size's `n_layers` is the number of blocks in the cell
+            n_head=model.n_heads,
+            slice_num=model.slice_num,
+            n_iterations=cfg.judge.recurrent.iterations,
+            out_dim=model.out_dim,
+            mlp_ratio=model.mlp_ratio,
+            act=model.act,
+            dropout=model.dropout,
+        )
+    return get_model("Transolver_Irregular_Mesh")(  # as in TransolverTrainer
+        space_dim=model.d,
+        n_layers=model.n_layers,
+        n_hidden=model.n_hidden,
+        dropout=model.dropout,
+        n_head=model.n_heads,
+        Time_Input=False,
+        mlp_ratio=model.mlp_ratio,
+        fun_dim=model.fun_dim,
+        out_dim=model.out_dim,
+        slice_num=model.slice_num,
+        ref=model.ref,
+        unified_pos=model.unified_pos,
+        act=model.act,
+    )
+
+
 class JudgeTrainer(TransolverTrainer):
     """The backbone's trainer with the judge's training samples. Size and length come from the config."""
+
+    def _build_model_impl(self):
+        self.model = build_model(self.cfg).to(**self.tkwargs)
+        self.logger.info(f"Initialized judge model: {self.model}")
 
     def _load_data_impl(self):
         X, U = load_dataset(self.cfg)
@@ -159,21 +197,8 @@ class RecurrentJudgeTrainer(JudgeTrainer):
     """
 
     def _build_model_impl(self):
-        model = self.cfg.problem.model
-        self.model = RecurrentTransolver(
-            in_dim=model.d + model.fun_dim,
-            n_hidden=model.n_hidden,
-            n_blocks=model.n_layers,  # for this method, the size's `n_layers` is the number of blocks in the cell
-            n_head=model.n_heads,
-            slice_num=model.slice_num,
-            n_iterations=self.cfg.judge.recurrent.iterations,
-            out_dim=model.out_dim,
-            mlp_ratio=model.mlp_ratio,
-            act=model.act,
-            dropout=model.dropout,
-        ).to(**self.tkwargs)
+        super()._build_model_impl()
         self.loss_fn = RelativeLpLoss(size_average=False)
-        self.logger.info(f"Initialized recurrent Transolver: {self.model}")
 
     def compute_step(self, batch, is_train: bool):
         x, _, y = (tensor.to(self.device) for tensor in batch)

@@ -5,10 +5,12 @@ Checks of the judge benchmark's evaluation code. Run after prepare.py:
 
 1. Synthetic checks of the ranking metrics, the calibration and the training sampler.
 2. Checks of the weight-tied Transolver (the model of the ens_recurrent judges).
-3. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
+3. Checks of the single-network judges: the final hidden states and the variance head.
+4. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
    the Deep Ensemble and for REEF-GP (skipped if those results do not exist).
 """
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -17,7 +19,9 @@ import yaml
 from olgp.judge.common import TARGETS, backbone_dir, judge_root, load_cfg, load_targets
 from olgp.judge.metrics import PROBABILISTIC, aurc_and_normalized, energy_score, ensemble_moments, fit_variance_calibration, probabilistic_metrics, ranking_metrics
 from olgp.judge.recurrent_transolver import RecurrentTransolver
-from olgp.judge.train_member import CyclingSampler
+from olgp.judge.single import final_states
+from olgp.judge.spreads import variance_head
+from olgp.judge.train_member import CyclingSampler, build_model
 
 
 def check(name, condition, detail=""):
@@ -80,6 +84,26 @@ def recurrent_checks():
           all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()))
 
 
+def single_checks():
+    torch.manual_seed(0)
+    x = torch.randn(2, 50, 2)
+    for method, size in (("ens_recurrent", "h16b2"), ("ens_transolver", "tiny")):
+        model = build_model(load_cfg(overrides=[f"judge.method={method}", f"judge.size={size}"])).eval()
+        states, output = final_states(model, x)
+        output_layer = model.head if method == "ens_recurrent" else lambda z: model.blocks[-1].mlp2(model.blocks[-1].ln_3(z))
+        with torch.no_grad():
+            check(f"{method}: the output layer applied to the final states gives the model output", torch.allclose(output_layer(states), output, atol=1e-6))
+
+    # A member whose error std depends on its hidden state: sigma = exp(z_0 / 2)
+    states = {split: torch.randn(n, 100, 8) for split, n in (("train", 200), ("val", 50), ("test", 50))}
+    true_sigma = {split: torch.exp(0.5 * z[..., 0]) for split, z in states.items()}
+    member = SimpleNamespace(states=states, y={split: torch.zeros_like(sigma) for split, sigma in true_sigma.items()},
+                             mean={split: sigma * torch.randn_like(sigma) for split, sigma in true_sigma.items()})
+    sigma, _ = variance_head(member, load_cfg().judge.spreads.head)
+    log_ratio = (sigma["test"] / true_sigma["test"]).log().abs().mean().item()
+    check("variance head recovers a state-dependent error std", log_ratio < 0.1, f"(mean |log ratio| {log_ratio:.3f})")
+
+
 def reproduction_checks():
     f_all, y = load_targets(judge_root(load_cfg()))
     y = y["test"]
@@ -120,5 +144,6 @@ def reproduction_checks():
 if __name__ == "__main__":
     synthetic_checks()
     recurrent_checks()
+    single_checks()
     reproduction_checks()
     print("All checks passed.")

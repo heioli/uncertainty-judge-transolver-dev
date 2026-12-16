@@ -45,6 +45,10 @@ judge:
     min_iterations: 3  # a training step draws K uniformly from min_iterations..iterations
     z0_std: 0.0        # standard deviation of a random start z_0 in training (0: start at zero, as in validation and deployment)
 
+  # Single-network judges (olgp/judge/single.py): sigma_g of one trained member. One block per estimator of olgp/judge/spreads.py
+  spreads:
+    head: {width: 64, epochs: 150, lr: 2.0e-3, weight_decay: 1.0e-2, batch_size: 25}  # lr: peak of the one-cycle schedule; batch: geometries
+
 # The judge is trained with the backbone's trainer, so its size and length replace the backbone's values
 problem:
   model:

@@ -8,7 +8,8 @@ the validation split ("cal"). The mean is always the backbone's prediction.
 
 A judge is trained without any backbone, so by default one judge (index 0) scores all five targets: the spread
 over targets then shows the variation between backbones, not that of retraining the judge. With --pairing own,
-target s is scored by its own repetition of the judge (index s).
+target s is scored by its own repetition of the judge (index s). For a single-network judge (olgp/judge/single.py),
+repetition k is member k of ensemble 0 with its estimated spread.
 
 Inputs, under Out/Judge/<Problem>/ (targets and references are written by prepare.py):
     targets/                               backbone predictions and the truth

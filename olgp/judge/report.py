@@ -311,15 +311,18 @@ def ablation_figure(summary, runs, metric, cost_axis, out_path, problem, pairing
 def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairing, n_targets, iterations):
     """All judge methods on the data setting COMPARISON_DATA: metric against the cost, one panel per training length.
 
-    Weight-tied judges have one colored line per width, every other judge method one black line.
+    Weight-tied judges have one colored line per width, every other judge method one black line. Ensembles (ens_*)
+    are drawn solid, single-network judges (olgp/judge/single.py) dashed.
     """
     cost = COST_AXES[cost_axis][0]
     runs = runs[runs.data == COMPARISON_DATA]
     lengths = sorted(runs.epochs.unique())
     lines = runs[["method", "width"]].drop_duplicates().sort_values(["method", "width"], na_position="first")
     color_of = lambda width: WIDTH_COLORS.get(width, TEXT)
+    linestyle_of = lambda method: "-" if method.startswith("ens_") else "--"
     judge_lines = (f"black: plain Transolvers · colored: weight-tied Transolvers, a cell of blocks iterated {iterations} times, "
-                   "one line per width; a marker is a number of distinct blocks (tiny has 2, small 4)")
+                   "one line per width; a marker is a number of distinct blocks (tiny has 2, small 4) · "
+                   "solid: ensemble of 5 members · dashed: one member with an estimated spread")
     caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "black and colored lines")
     caption.insert(4, "Judges: " + judge_lines + f" · judge data: {COMPARISON_DATA}")
     fig, axes, legend_anchor = panel_figure(len(lengths), caption)
@@ -327,10 +330,11 @@ def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairi
     for ax, epochs in zip(axes, lengths):
         for line in lines.itertuples():
             same_width = runs.width.isna() if np.isnan(line.width) else runs.width == line.width
-            draw_line(ax, summary, runs[(runs.epochs == epochs) & (runs.method == line.method) & same_width], metric, cost, color_of(line.width))
+            draw_line(ax, summary, runs[(runs.epochs == epochs) & (runs.method == line.method) & same_width], metric, cost, color_of(line.width),
+                      linestyle_of(line.method))
         draw_references(ax, summary, metric, cost)
 
-    handles = [Line2D([], [], color=color_of(line.width), linewidth=2,
+    handles = [Line2D([], [], color=color_of(line.width), linewidth=2, linestyle=linestyle_of(line.method),
                       label=line.method + ("" if np.isnan(line.width) else f", width {line.width:.0f}")) for line in lines.itertuples()]
     handles += marker_handles(runs) + reference_handles()
     finish_figure(fig, axes, [f"Judges trained for {epochs} epochs" for epochs in lengths], metric, cost_axis, handles, legend_anchor, out_path)

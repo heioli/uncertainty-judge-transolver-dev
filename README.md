@@ -152,6 +152,7 @@ The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other;
 | `prepare.py` | Stores what the judges are compared against |
 | `train_member.py` | Trains one judge member |
 | `recurrent_transolver.py` | The weight-tied Transolver of the `ens_recurrent` judges |
+| `single.py`, `spreads.py` | Single-network judges: one trained member with an estimated spread |
 | `metrics.py` | Judge scores, calibration, metrics |
 | `evaluate.py` | Evaluates stored judges and reference methods into `eval/results_long.csv` |
 | `report.py`, `export_headline.py` | Tables and figures |
@@ -183,6 +184,15 @@ METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh   # all 12 sizes on th
 ```
 
 `report.py` then also writes `report/comparison/`: all judge methods in one figure, with one panel per training length.
+
+**Single-network judges (`head_transolver`, `head_recurrent`).** An ensemble judge needs 5 trained members to get `sigma_g`. A single-network judge uses one trained member for `g` and estimates `sigma_g` from that member alone; no member is retrained. The estimators are in `olgp/judge/spreads.py`, their settings in `judge.spreads` of `configs/config_judge.yaml`. The first one, `head`, is a small MLP on the member's final hidden state at a mesh point, trained with the Gaussian negative log-likelihood on the member's own errors on its training samples (about 5 s per member, 8,385 added parameters at width 64).
+
+```bash
+python -m olgp.judge.single                                                       # every trained member of every method
+python -m olgp.judge.single --method ens_recurrent --configs h64b2__all500__ep500
+```
+
+A method is named `<spread>_<architecture>`: `ens_recurrent` is the spread of 5 weight-tied members, `head_recurrent` one weight-tied member with a variance head. The judge of member `k` is stored as `runs/head_recurrent/<config>/ensemble_<k>/judge.pt`, so by default judge 0 scores all 5 targets, and with `--pairing own` judge `s` scores target `s`. In `report/comparison/`, ensembles are drawn solid and single-network judges dashed. A further estimator is one function in `spreads.py`, one entry in its `SPREADS` and one block in `judge.spreads`.
 
 `evaluate.py` reports the metrics of step 5, ranking metrics of the score against the backbone's error (Spearman correlation and AURC, per mesh point and per test sample), all of them also per geometry-novelty quartile, and the training and evaluation cost. Reference rows on the same targets: REEF-GP and LUNO-LA (stored predictions), `EnsJudge` (the other 4 backbones scored like a judge), `Disagree2` (disagreement with one other backbone) and `Const` (one standard deviation for all points, fitted on validation).
 

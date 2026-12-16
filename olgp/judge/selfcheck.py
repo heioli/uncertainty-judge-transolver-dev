@@ -5,10 +5,12 @@ Checks of the judge benchmark's evaluation code. Run after prepare.py:
 
 1. Synthetic checks of the ranking metrics, the calibration and the training sampler.
 2. Checks of the weight-tied Transolver (the model of the ens_recurrent judges).
-3. Checks of the single-network judges: the final hidden states and the variance head.
-4. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
+3. Checks of the contraction penalty of the ens_recurrent_hinge judges: its value and its gradient.
+4. Checks of the single-network judges: the final hidden states and the variance head.
+5. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
    the Deep Ensemble and for REEF-GP (skipped if those results do not exist).
 """
+import copy
 import os
 from types import SimpleNamespace
 
@@ -17,6 +19,7 @@ import torch
 import yaml
 
 from olgp.judge.common import TARGETS, backbone_dir, judge_root, load_cfg, load_targets
+from olgp.judge.contraction import jacobian_norm
 from olgp.judge.metrics import PROBABILISTIC, aurc_and_normalized, energy_score, ensemble_moments, fit_variance_calibration, probabilistic_metrics, ranking_metrics
 from olgp.judge.recurrent_transolver import RecurrentTransolver
 from olgp.judge.single import final_states
@@ -84,13 +87,52 @@ def recurrent_checks():
           all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()))
 
 
+def contraction_checks():
+    """In double precision, on a small weight-tied Transolver with 2 geometries of 6 mesh points."""
+    torch.manual_seed(0)
+    model = build_model(load_cfg(overrides=["judge.method=ens_recurrent_hinge", "judge.size=h16b2"])).double()
+    x = torch.randn(2, 6, 2, dtype=torch.double)
+    with torch.no_grad():
+        features = model.encode(x)
+        *_, z = model.states(x, n_iterations=3)
+
+    # Value: with many rounds of power iteration, the estimate is the largest singular value of the dense Jacobian
+    estimate = jacobian_norm(model, x, z, power_rounds=200, fd_step=1e-6)
+    jacobian = torch.autograd.functional.jacobian(lambda state: model.step(state, features), z)  # [2, 6, h, 2, 6, h]
+    exact = torch.stack([torch.linalg.matrix_norm(jacobian[b, :, :, b].reshape(z[b].numel(), -1), ord=2) for b in range(2)])
+    error = ((estimate - exact).abs() / exact).max().item()
+    check("contraction: the estimate is sigma_max of the Jacobian of one iteration", error < 1e-2, f"(largest relative difference {error:.1e})")
+
+    # Gradient in the parameters, against central differences along a random direction. Without power iteration the
+    # direction v is the random start, so the same seed gives the same v for every parameter value.
+    def total(model):
+        torch.manual_seed(1)
+        return jacobian_norm(model, x, z, power_rounds=0, fd_step=1e-3).sum()
+
+    gradients = torch.autograd.grad(total(model), list(model.parameters()), allow_unused=True)
+    torch.manual_seed(2)
+    direction = [torch.randn_like(p) for p in model.parameters()]
+    analytic = sum((g * d).sum().item() for g, d in zip(gradients, direction) if g is not None)
+
+    def shifted(step):
+        moved = copy.deepcopy(model)
+        with torch.no_grad():
+            for p, d in zip(moved.parameters(), direction):
+                p.add_(step * d)
+        return total(moved).item()
+
+    numeric = (shifted(1e-6) - shifted(-1e-6)) / 2e-6
+    error = abs(analytic - numeric) / abs(numeric)
+    check("contraction: the parameter gradient of the estimate matches finite differences", error < 1e-5, f"(relative difference {error:.1e})")
+
+
 def single_checks():
     torch.manual_seed(0)
     x = torch.randn(2, 50, 2)
-    for method, size in (("ens_recurrent", "h16b2"), ("ens_transolver", "tiny")):
+    for method, size in (("ens_recurrent", "h16b2"), ("ens_recurrent_hinge", "h16b2"), ("ens_transolver", "tiny")):
         model = build_model(load_cfg(overrides=[f"judge.method={method}", f"judge.size={size}"])).eval()
         states, output = final_states(model, x)
-        output_layer = model.head if method == "ens_recurrent" else lambda z: model.blocks[-1].mlp2(model.blocks[-1].ln_3(z))
+        output_layer = model.head if isinstance(model, RecurrentTransolver) else lambda z: model.blocks[-1].mlp2(model.blocks[-1].ln_3(z))
         with torch.no_grad():
             check(f"{method}: the output layer applied to the final states gives the model output", torch.allclose(output_layer(states), output, atol=1e-6))
 
@@ -144,6 +186,7 @@ def reproduction_checks():
 if __name__ == "__main__":
     synthetic_checks()
     recurrent_checks()
+    contraction_checks()
     single_checks()
     reproduction_checks()
     print("All checks passed.")

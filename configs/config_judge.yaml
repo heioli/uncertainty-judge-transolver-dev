@@ -7,7 +7,9 @@ defaults:
   - _self_
 
 judge:
-  method: "ens_transolver"  # "ens_transolver": plain Transolvers | "ens_recurrent": weight-tied Transolvers
+  # "ens_transolver": plain Transolvers | "ens_recurrent": weight-tied Transolvers |
+  # "ens_recurrent_hinge": weight-tied Transolvers trained with the contraction penalty `hinge`
+  method: "ens_transolver"
   size: "tiny"    # a key of `sizes`
   data: "all500"  # a key of `datas`
   epochs: 500     # one epoch is always N_train samples (125 steps on NACA), whatever the size of the judge's data
@@ -39,11 +41,19 @@ judge:
     pool500:    {kind: "pool", n: 500}     # extra data: samples that no training, validation or test split uses
     pool1500:   {kind: "pool", n: 1500}
 
-  # Weight-tied judges only (ens_recurrent)
+  # Weight-tied judges only (ens_recurrent, ens_recurrent_hinge)
   recurrent:
     iterations: 5      # K of validation and deployment
     min_iterations: 3  # a training step draws K uniformly from min_iterations..iterations
     z0_std: 0.0        # standard deviation of a random start z_0 in training (0: start at zero, as in validation and deployment)
+
+  # ens_recurrent_hinge only: every training step adds  weight * relu(sigma_max - threshold)^2  per geometry to the loss.
+  # sigma_max: largest singular value of the Jacobian of one iteration, d z_{k+1} / d z_k, at the last iterate of the step
+  hinge:
+    weight: 0.3
+    threshold: 0.8
+    power_rounds: 2    # rounds of power iteration that find the direction of sigma_max
+    fd_step: 1.0e-3    # finite-difference step of the Jacobian product, relative to the norm of the state
 
   # Single-network judges (olgp/judge/single.py): sigma_g of one trained member. One block per estimator of olgp/judge/spreads.py
   spreads:

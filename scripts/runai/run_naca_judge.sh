@@ -17,6 +17,7 @@
 # Usage (from anywhere):
 #   bash scripts/runai/run_naca_judge.sh                             # plain Transolvers, tiny and small: 90 jobs
 #   METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh        # weight-tied Transolvers, 12 sizes: 180 jobs
+#   METHOD=ens_recurrent_hinge bash scripts/runai/run_naca_judge.sh  # the same 180 jobs, trained with the contraction hinge
 #   SIZES="full" bash scripts/runai/run_naca_judge.sh                # full-size judges: 45 jobs
 #   SIZES="tiny" DATAS="all500" EPOCHS="500" bash scripts/runai/run_naca_judge.sh   # a part: 5 jobs
 #   DATAS="pool500 pool1500" EPOCHS="500" bash scripts/runai/run_naca_judge.sh      # the extra-data settings
@@ -26,6 +27,7 @@
 #   ens_transolver: tiny 10 / 2 / 0.4 min, small 19 / 4 / 0.8 min, full 36 / 7 / 1.5 min.
 #   ens_recurrent:  b1 21 / 4 / 0.8 min, b2 35 / 7 / 1.4 min, b4 71 / 14 / 3 min, b8 138 / 28 / 6 min for every width
 #                   (b2 measured over 100 epochs, the others scaled from shorter runs); all 180 jobs: about 82 GPU-hours.
+#   ens_recurrent_hinge: about 1.8 times ens_recurrent (h32b4: 14 s instead of 8 s per epoch).
 #
 # Outputs: $MY_WORK_DIR/Out/Judge/Naca/runs/<method>/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
 # Afterwards, on a machine with a GPU:
@@ -50,8 +52,10 @@ MY_NODE_POOL="a100-40g"
 
 ## Experiment
 PROBLEM="transolver/naca"
-METHOD=${METHOD:-"ens_transolver"}  # ens_transolver: plain Transolvers | ens_recurrent: weight-tied Transolvers
-if [ "$METHOD" = "ens_recurrent" ]; then
+METHOD=${METHOD:-"ens_transolver"}  # ens_transolver: plain Transolvers | ens_recurrent: weight-tied Transolvers | ens_recurrent_hinge: with the contraction hinge
+JOB_TAG=""  # distinguishes the job names of methods that share their sizes
+if [ "$METHOD" = "ens_recurrent_hinge" ]; then JOB_TAG="-hinge"; fi
+if [[ "$METHOD" == ens_recurrent* ]]; then
 	# h<width>b<blocks in the cell>, ordered by training time (it grows with the number of blocks)
 	DEFAULT_SIZES="h16b1 h32b1 h64b1 h16b2 h32b2 h64b2 h16b4 h32b4 h64b4 h16b8 h32b8 h64b8"
 	DEFAULT_DATAS="all500"
@@ -88,7 +92,7 @@ for MEMBER in $MEMBERS; do
 	        pwd && \
 	        $STEPS"
 
-	arg_job_name="$CLUSTER_USER-naca-judge-$SIZE-$DATA-ep$EPOCH-e$ENSEMBLE-m$MEMBER"  ### JOB NAME (lowercase, unique) ###
+	arg_job_name="$CLUSTER_USER-naca-judge$JOB_TAG-$SIZE-$DATA-ep$EPOCH-e$ENSEMBLE-m$MEMBER"  ### JOB NAME (lowercase, unique) ###
 
 	echo "Job [$arg_job_name] gpu $MY_GPU_AMOUNT, method $METHOD, size $SIZE, data $DATA, epochs $EPOCH, ensemble $ENSEMBLE, member $MEMBER"
 	if [ -n "$DRY_RUN" ]; then

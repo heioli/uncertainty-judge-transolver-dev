@@ -152,6 +152,7 @@ The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other;
 | `prepare.py` | Stores what the judges are compared against |
 | `train_member.py` | Trains one judge member |
 | `recurrent_transolver.py` | The weight-tied Transolver of the `ens_recurrent` judges |
+| `contraction.py` | The contraction penalty of the `ens_recurrent_hinge` judges |
 | `single.py`, `spreads.py` | Single-network judges: one trained member with an estimated spread |
 | `metrics.py` | Judge scores, calibration, metrics |
 | `evaluate.py` | Evaluates stored judges and reference methods into `eval/results_long.csv` |
@@ -183,16 +184,25 @@ python olgp/judge/train_member.py -m judge.method=ens_recurrent judge.size=h16b1
 METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh   # all 12 sizes on the cluster: 180 jobs, the shortest first
 ```
 
-`report.py` then also writes `report/comparison/`: all judge methods in one figure, with one panel per training length.
+`report.py` then also writes `report/comparison/`: all judge methods in one figure, with one row per spread (ensemble, variance head) and one column per training length. In every figure, the solid gray line is the value of `EnsJudge`, the ensemble of the other 4 backbones.
 
-**Single-network judges (`head_transolver`, `head_recurrent`).** An ensemble judge needs 5 trained members to get `sigma_g`. A single-network judge uses one trained member for `g` and estimates `sigma_g` from that member alone; no member is retrained. The estimators are in `olgp/judge/spreads.py`, their settings in `judge.spreads` of `configs/config_judge.yaml`. The first one, `head`, is a small MLP on the member's final hidden state at a mesh point, trained with the Gaussian negative log-likelihood on the member's own errors on its training samples (about 5 s per member, 8,385 added parameters at width 64).
+**Weight-tied judges with a contraction hinge (`ens_recurrent_hinge`).** An `ens_recurrent` judge is only trained for 3–5 iterations: iterated further, its error rises and some members never settle. `ens_recurrent_hinge` adds one term to the loss of every training step, `weight * relu(sigma_max - threshold)^2` per geometry, where `sigma_max` is the largest singular value of the Jacobian of one iteration, `d z_{k+1} / d z_k`, at the last iterate of the step. Below 1, the iteration is a contraction and converges to the same state from every start. `sigma_max` is estimated with 2 rounds of power iteration; its Jacobian products are finite differences of the iteration, because the parameter gradient of an autograd Jacobian product through `nn.LayerNorm` is wrong (`olgp/judge/contraction.py`). The values are in `judge.hinge` of `configs/config_judge.yaml` (weight 0.3, threshold 0.8). Model, sizes, seeds, data, the range of `K` in training and `K = 5` in validation and deployment are those of `ens_recurrent`, so the hinge is the only difference between the two methods and their configurations have the same names. Training takes about 1.8 times as long. In `report/comparison/`, the hinge judges are the dashed lines.
+
+```bash
+python olgp/judge/train_member.py -m judge.method=ens_recurrent_hinge judge.size=h32b4 judge.epochs=100 judge.member=0,1,2,3,4
+METHOD=ens_recurrent_hinge bash scripts/runai/run_naca_judge.sh   # all 12 sizes on the cluster
+```
+
+In a scratch run of `h32b4` for 100 epochs (one seed), the hinge member had 4.52 % test rL2 at `K = 5` and 4.51 % at `K = 100`, and every test geometry settled within 7 iterations; the five `ens_recurrent` members have 5.1–14.2 % at `K = 5`.
+
+**Single-network judges (`head_transolver`, `head_recurrent`, `head_recurrent_hinge`).** An ensemble judge needs 5 trained members to get `sigma_g`. A single-network judge uses one trained member for `g` and estimates `sigma_g` from that member alone; no member is retrained. The estimators are in `olgp/judge/spreads.py`, their settings in `judge.spreads` of `configs/config_judge.yaml`. The first one, `head`, is a small MLP on the member's final hidden state at a mesh point, trained with the Gaussian negative log-likelihood on the member's own errors on its training samples (about 5 s per member, 8,385 added parameters at width 64).
 
 ```bash
 python -m olgp.judge.single                                                       # every trained member of every method
 python -m olgp.judge.single --method ens_recurrent --configs h64b2__all500__ep500
 ```
 
-A method is named `<spread>_<architecture>`: `ens_recurrent` is the spread of 5 weight-tied members, `head_recurrent` one weight-tied member with a variance head. The judge of member `k` is stored as `runs/head_recurrent/<config>/ensemble_<k>/judge.pt`, so by default judge 0 scores all 5 targets, and with `--pairing own` judge `s` scores target `s`. In `report/comparison/`, ensembles are drawn solid and single-network judges dashed. A further estimator is one function in `spreads.py`, one entry in its `SPREADS` and one block in `judge.spreads`.
+A method is named `<spread>_<architecture>`: `ens_recurrent` is the spread of 5 weight-tied members, `head_recurrent` one weight-tied member with a variance head. The judge of member `k` is stored as `runs/head_recurrent/<config>/ensemble_<k>/judge.pt`, so by default judge 0 scores all 5 targets, and with `--pairing own` judge `s` scores target `s`. In `report/comparison/`, each spread has its own row, and the judges of the other rows are repeated as gray dots. A further estimator is one function in `spreads.py`, one entry in its `SPREADS` and one block in `judge.spreads`; a title for its row goes into `SPREAD_ROWS` of `report.py`.
 
 `evaluate.py` reports the metrics of step 5, ranking metrics of the score against the backbone's error (Spearman correlation and AURC, per mesh point and per test sample), all of them also per geometry-novelty quartile, and the training and evaluation cost. Reference rows on the same targets: REEF-GP and LUNO-LA (stored predictions), `EnsJudge` (the other 4 backbones scored like a judge), `Disagree2` (disagreement with one other backbone) and `Const` (one standard deviation for all points, fitted on validation).
 

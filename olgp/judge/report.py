@@ -6,7 +6,8 @@ Outputs, under Out/Judge/<Problem>/report/:
     ablation_table.md                 every judge configuration
     <method>/params_<metric>.png      metric against the number of parameters, one panel per data setting
     <method>/time_<metric>.png        metric against the training time
-    comparison/params_<metric>.png    all judge methods in one figure, one panel per training length (data all500)
+    comparison/params_<metric>.png    all judge methods in one figure (data all500): one row per way to get the spread
+                                      (ensemble, variance head), one column per training length
     comparison/time_<metric>.png
 
 Usage:
@@ -44,6 +45,7 @@ REFERENCES = {
     "REEFGP": ("REEF-GP", "std", "D"),
     "EnsJudge": ("Ensemble judge (4 backbones)", "u", "*"),
 }
+TO_BEAT = "EnsJudge"  # also drawn as a horizontal line in every figure: the reference that a judge should beat
 
 # Figures: metric -> (calibration, axis label, what it measures)
 FIGURES = {
@@ -65,14 +67,23 @@ COST_AXES = {
 }
 EPOCH_COLORS = {500: "#257de0", 100: "#f47230", 20: "#00b894"}  # a training length keeps its color in every figure
 SIZE_MARKERS = {"full": "o", "small": "s", "tiny": "^"}
+SIZE_LAYERS = {"full": 8, "small": 4, "tiny": 2}
+HOLLOW = {"markersize": 6.5, "markerfacecolor": "white", "markeredgewidth": 1.6}  # plain Transolvers in the comparison figures
 # Weight-tied judges have sizes h<width>b<blocks>. A width keeps its color and line style in every figure, and the
 # marker shows the number of blocks in the cell: the same shapes as the plain Transolvers with 2, 4 and 8 layers
 # (tiny, small, full).
 WIDTH_COLORS = {16: "#257de0", 32: "#f47230", 64: "#00b894"}
 WIDTH_LINESTYLES = {16: ":", 32: "--", 64: "-"}
 BLOCK_MARKERS = {1: "p", 2: "^", 4: "s", 8: "o"}
+# Comparison figures: line style of an architecture (a method name without its spread); solid if it is not listed
+HINGE_LINESTYLE = "--"
+ARCHITECTURE_LINESTYLES = {"recurrent_hinge": HINGE_LINESTYLE}
 COMPARISON_DATA = "all500"  # judge data setting of the comparison figures
-TEXT, GRAY, GRID = "#191919", "#666666", "#e6e6e6"
+# Rows of the comparison figures: prefix of the method name -> (title of the row, name of these judges in the other rows)
+SPREAD_ROWS = {"ens": ("Ensemble of 5 members", "ensembles"), "head": ("One member + variance head", "single-member judges")}
+SIZE_LABELS = {"tiny": "tiny: 2 layers, width 16", "small": "small: 4 layers, width 32", "full": "full: 8 layers, width 128"}
+TEXT, GRAY, GRID, FAINT = "#191919", "#666666", "#e6e6e6", "#d3d3d3"
+REFERENCE_LINES = {"Const": (0, (6, 4)), TO_BEAT: "-"}  # references drawn as a horizontal line -> line style
 
 
 # ==========================================
@@ -178,45 +189,47 @@ def to_latex(header, rows):
 # ==========================================
 # Figures
 # ==========================================
-def figure_caption(problem, metric, cost_axis, pairing, n_targets, judge_lines):
+def figure_caption(problem, metric, cost_axis, pairing, n_targets, judge_lines, error_bars=True):
     """A few short lines, one topic each: setting, error bars, metric, scores, cost axis."""
     calib, _, meaning = FIGURES[metric]
     calibration = " · variance a²·score² + b², (a, b) fit on validation" if calib == "cal" else ""
     spread = "one judge scores all, so bars omit judge retraining" if pairing == "shared" else "each backbone has its own judge"
+    bars = f"bars: std ({spread})" if error_bars else "their std is in the tables and in the figures of each method"
     return [
         f"{problem} test set · every method scores the prediction of a pretrained Transolver backbone",
-        f"Points: mean over {n_targets} backbones · bars: std ({spread})",
+        f"Points: mean over {n_targets} backbones · {bars}",
         f"Metric: {meaning}{calibration}",
         r"Judge score: $u=\sqrt{(f-\bar{g})^2+\sigma_g^2}$ " + f"({judge_lines})",
-        "Gray: Ensemble judge = other 4 backbones as g · Disagreement = |f − f'| · REEF-GP, LUNO-LA: own std",
+        "Gray: Ensemble judge = other 4 backbones as g (solid line: its value, to beat) · Disagreement = |f − f'| · REEF-GP, LUNO-LA: own std",
         COST_AXES[cost_axis][2],
     ]
 
 
-def panel_figure(n_panels, caption_lines):
-    """An empty figure: n_panels panels in a row, a margin for the legend on the right, the caption below.
+def panel_figure(n_panels, caption_lines, n_rows=1):
+    """An empty figure: n_rows rows of n_panels panels, a margin for the legend on the right, the caption below.
 
-    Returns the figure, its axes and the anchor of the legend (figure coordinates).
+    Returns the figure, its axes [n_rows, n_panels] and the anchor of the legend (figure coordinates).
     """
     # Layout in inches: panels of fixed size
-    panel_w, panel_h, gap, left, right, top = 3.1, 2.6, 0.15, 0.8, 2.7, 0.4
+    panel_w, panel_h, gap, row_gap, left, right, top = 3.1, 2.6, 0.15, 0.4, 0.8, 2.7, 0.4 if n_rows == 1 else 0.6
     width = left + n_panels * panel_w + (n_panels - 1) * gap + right
     # Each topic on its own line(s); continuation lines indented. Lines with math are not wrapped: their source is longer than they render
     chars = int(18.5 * (width - left - 0.2))  # about 18.5 characters per inch at 7.5 pt
     caption = [part for line in caption_lines for part in ([line] if "$" in line else textwrap.wrap(line, chars, subsequent_indent="    "))]
     bottom = 0.65 + 0.15 * len(caption)
-    height = bottom + panel_h + top
+    height = bottom + n_rows * panel_h + (n_rows - 1) * row_gap + top
 
-    fig, axes = plt.subplots(1, n_panels, figsize=(width, height), sharey=True, squeeze=False, facecolor="white")
-    fig.subplots_adjust(left=left / width, right=1 - right / width, top=1 - top / height, bottom=bottom / height, wspace=gap / panel_w)
+    fig, axes = plt.subplots(n_rows, n_panels, figsize=(width, height), sharex="col", sharey=True, squeeze=False, facecolor="white")
+    fig.subplots_adjust(left=left / width, right=1 - right / width, top=1 - top / height, bottom=bottom / height, wspace=gap / panel_w,
+                        hspace=row_gap / panel_h)
     fig.text(left / width, 0.1 / height, "\n".join(caption), fontsize=7.5, color=GRAY, va="bottom", ha="left", linespacing=1.4)
-    for ax in axes[0]:
+    for ax in axes.flat:
         ax.grid(True, color=GRID, linewidth=0.8)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
         ax.spines[["left", "bottom"]].set_color(GRID)
         ax.tick_params(colors=GRAY, labelsize=8)
-    return fig, axes[0], (1 - (right - 0.15) / width, 1 - top / height)
+    return fig, axes, (1 - (right - 0.15) / width, 1 - top / height)
 
 
 def marker_of(run):
@@ -224,33 +237,44 @@ def marker_of(run):
     return SIZE_MARKERS.get(run.size, "o") if np.isnan(run.blocks) else BLOCK_MARKERS.get(int(run.blocks), "o")
 
 
-def draw_line(ax, summary, runs, metric, cost, color, linestyle="-"):
-    """The judge configurations in `runs` as one line, ordered by their cost."""
-    calib = FIGURES[metric][0]
-    points = []  # (x, y, std of y, marker)
-    for run in runs.itertuples():
-        x, y = get(summary, run.method, run.config, cost), get(summary, run.method, run.config, metric, "u", calib)
-        if x is not None and y is not None:
-            points.append((x["mean"], y["mean"], y["std"], marker_of(run)))
-    points.sort()
-    ax.errorbar([p[0] for p in points], [p[1] for p in points], yerr=[p[2] for p in points], color=color, linestyle=linestyle,
-                linewidth=2, capsize=2.5, elinewidth=1, zorder=3)
+def judge_point(summary, run, metric, cost):
+    """(cost, mean, std) of one judge configuration, or None if one of them is missing."""
+    x, y = get(summary, run.method, run.config, cost), get(summary, run.method, run.config, metric, "u", FIGURES[metric][0])
+    return None if x is None or y is None else (x["mean"], y["mean"], y["std"])
+
+
+def draw_line(ax, summary, runs, metric, cost, color, linestyle="-", error_bars=True, hollow=False):
+    """The judge configurations in `runs` as one line, ordered by their number of layers or blocks."""
+    runs = runs.assign(layers=runs.blocks.fillna(runs["size"].map(SIZE_LAYERS))).sort_values("layers")
+    points = [(judge_point(summary, run, metric, cost), marker_of(run)) for run in runs.itertuples()]
+    points = [(*point, marker) for point, marker in points if point is not None]  # (x, y, std of y, marker)
+    ax.errorbar([p[0] for p in points], [p[1] for p in points], yerr=[p[2] for p in points] if error_bars else None, color=color,
+                linestyle=linestyle, linewidth=2, capsize=2.5, elinewidth=1, zorder=3)
+    style = HOLLOW if hollow else {"markersize": 7, "markeredgecolor": "white", "markeredgewidth": 1.5}
     for x, y, _, marker in points:
-        ax.plot([x], [y], marker=marker, color=color, markersize=7, markeredgecolor="white", markeredgewidth=1.5, zorder=4)
+        ax.plot([x], [y], marker=marker, color=color, zorder=4, **style)
 
 
-def draw_references(ax, summary, metric, cost):
-    """The reference methods in gray: a point at their cost, or a horizontal line if they have none."""
+def draw_references(ax, summary, metric, cost, x_min=None, error_bars=True):
+    """The reference methods in gray: a point at their cost and, for those in REFERENCE_LINES, a horizontal line.
+
+    A method that costs less than x_min is drawn at x_min, with its cost written next to it.
+    """
     calib = FIGURES[metric][0]
     for method, (_, score, marker) in REFERENCES.items():
         x, y = get(summary, method, "-", cost), get(summary, method, "-", metric, score, calib)
         if y is None or np.isnan(y["mean"]):
             continue
+        if method in REFERENCE_LINES:
+            ax.axhline(y["mean"], color=GRAY, linewidth=1.5, linestyle=REFERENCE_LINES[method], zorder=2)
         if marker is None or x is None:
-            ax.axhline(y["mean"], color=GRAY, linewidth=1.5, linestyle=(0, (6, 4)), zorder=2)
-        else:
-            ax.errorbar([x["mean"]], [y["mean"]], yerr=[y["std"]], color=GRAY, marker=marker, markersize=11 if marker == "*" else 7.5,
-                        markeredgecolor="white", markeredgewidth=1.2, capsize=2.5, elinewidth=1, zorder=5)
+            continue
+        cheap = x_min is not None and x["mean"] < x_min
+        position = x_min if cheap else x["mean"]
+        ax.errorbar([position], [y["mean"]], yerr=[y["std"]] if error_bars else None, color=GRAY, marker=marker,
+                    markersize=11 if marker == "*" else 7.5, markeredgecolor="white", markeredgewidth=1.2, capsize=2.5, elinewidth=1, zorder=5)
+        if cheap:
+            ax.annotate(f"← {x['mean']:,.0f}", (position, y["mean"]), xytext=(-4, 8), textcoords="offset points", fontsize=7, color=GRAY)
 
 
 def marker_handles(runs):
@@ -264,11 +288,10 @@ def marker_handles(runs):
 
 def reference_handles():
     handles = []
-    for label, _, marker in REFERENCES.values():
-        if marker is None:
-            handles.append(Line2D([], [], color=GRAY, linewidth=1.5, linestyle=(0, (6, 4)), label=label))
-        else:
-            handles.append(Line2D([], [], color=GRAY, marker=marker, linestyle="none", markersize=10 if marker == "*" else 7, label=label))
+    for method, (label, _, marker) in REFERENCES.items():
+        linestyle = REFERENCE_LINES.get(method, "none")
+        handles.append(Line2D([], [], color=GRAY, linewidth=1.5, linestyle=linestyle, marker=marker, markersize=10 if marker == "*" else 7,
+                              markeredgecolor="white" if method in REFERENCE_LINES else GRAY, label=label))
     return handles
 
 
@@ -294,6 +317,7 @@ def ablation_figure(summary, runs, metric, cost_axis, out_path, problem, pairing
     widths = sorted(runs.width.dropna().unique())
     caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "colored lines")
     fig, axes, legend_anchor = panel_figure(len(datas), caption)
+    axes = axes[0]
 
     for ax, data in zip(axes, datas):
         for (epochs, width), runs_of_line in runs[runs.data == data].groupby(["epochs", "width"], dropna=False):
@@ -309,35 +333,78 @@ def ablation_figure(summary, runs, metric, cost_axis, out_path, problem, pairing
 
 
 def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairing, n_targets, iterations):
-    """All judge methods on the data setting COMPARISON_DATA: metric against the cost, one panel per training length.
+    """All judge methods on the data setting COMPARISON_DATA: metric against the cost, one column per training length.
 
-    Weight-tied judges have one colored line per width, every other judge method one black line. Ensembles (ens_*)
-    are drawn solid, single-network judges (olgp/judge/single.py) dashed.
+    A judge method is named <spread>_<architecture>. Each spread (SPREAD_ROWS) has its own row, in which the judges of
+    the other rows are repeated as gray dots. Weight-tied judges have one colored line per width with filled markers
+    (dashed if they were trained with the contraction hinge), the plain Transolvers one black line with hollow markers.
     """
-    cost = COST_AXES[cost_axis][0]
+    cost, x_label = COST_AXES[cost_axis][:2]
     runs = runs[runs.data == COMPARISON_DATA]
+    names = runs.method.str.split("_", n=1)  # <spread>_<architecture>
+    runs = runs.assign(spread=names.str[0], linestyle=names.str[1].map(ARCHITECTURE_LINESTYLES).fillna("-"))
     lengths = sorted(runs.epochs.unique())
-    lines = runs[["method", "width"]].drop_duplicates().sort_values(["method", "width"], na_position="first")
-    color_of = lambda width: WIDTH_COLORS.get(width, TEXT)
-    linestyle_of = lambda method: "-" if method.startswith("ens_") else "--"
-    judge_lines = (f"black: plain Transolvers · colored: weight-tied Transolvers, a cell of blocks iterated {iterations} times, "
-                   "one line per width; a marker is a number of distinct blocks (tiny has 2, small 4) · "
-                   "solid: ensemble of 5 members · dashed: one member with an estimated spread")
-    caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "black and colored lines")
-    caption.insert(4, "Judges: " + judge_lines + f" · judge data: {COMPARISON_DATA}")
-    fig, axes, legend_anchor = panel_figure(len(lengths), caption)
+    spreads = [spread for spread in SPREAD_ROWS if spread in set(runs.spread)] + sorted(set(runs.spread) - set(SPREAD_ROWS))
+    caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "black and colored lines", error_bars=False)
+    caption.insert(4, f"Judges: plain Transolvers, or weight-tied Transolvers with a cell of blocks iterated {iterations} times · "
+                      f"judge data: {COMPARISON_DATA}")
+    fig, axes, legend_anchor = panel_figure(len(lengths), caption, n_rows=len(spreads))
 
-    for ax, epochs in zip(axes, lengths):
-        for line in lines.itertuples():
-            same_width = runs.width.isna() if np.isnan(line.width) else runs.width == line.width
-            draw_line(ax, summary, runs[(runs.epochs == epochs) & (runs.method == line.method) & same_width], metric, cost, color_of(line.width),
-                      linestyle_of(line.method))
-        draw_references(ax, summary, metric, cost)
+    # The same horizontal axis everywhere. It follows the judges: a reference that is more than 10 times cheaper is drawn at the edge
+    judge_costs = [point[0] for point in (judge_point(summary, run, metric, cost) for run in runs.itertuples()) if point is not None]
+    reference_costs = [x["mean"] for x in (get(summary, method, "-", cost) for method in REFERENCES) if x is not None]
+    x_min = min([x for x in reference_costs if x > min(judge_costs) / 10] + judge_costs) / 1.6
+    x_max = max(reference_costs + judge_costs)
 
-    handles = [Line2D([], [], color=color_of(line.width), linewidth=2, linestyle=linestyle_of(line.method),
-                      label=line.method + ("" if np.isnan(line.width) else f", width {line.width:.0f}")) for line in lines.itertuples()]
-    handles += marker_handles(runs) + reference_handles()
-    finish_figure(fig, axes, [f"Judges trained for {epochs} epochs" for epochs in lengths], metric, cost_axis, handles, legend_anchor, out_path)
+    for row, spread in zip(axes, spreads):
+        title, _ = SPREAD_ROWS.get(spread, (spread, spread))
+        row[0].set_title(title, fontsize=9, color=TEXT, loc="left", fontweight="bold")
+        row[0].set_ylabel(FIGURES[metric][1], fontsize=8.5, color=TEXT)
+        others = [other for other in spreads if other != spread]
+        if others:
+            name = SPREAD_ROWS.get(others[0], (None, others[0]))[1] if len(others) == 1 else "all other judges"
+            row[-1].set_title(f"gray dots: {name}", fontsize=8, color=GRAY, loc="right")
+        for ax, epochs in zip(row, lengths):
+            runs_of_panel = runs[runs.epochs == epochs]
+            for run in runs_of_panel[runs_of_panel.spread != spread].itertuples():
+                point = judge_point(summary, run, metric, cost)
+                if point is not None:
+                    ax.plot([point[0]], [point[1]], marker="o", markersize=5, color=FAINT, markeredgecolor="white", markeredgewidth=0.6, zorder=2.5)
+            for (_, width), runs_of_line in runs_of_panel[runs_of_panel.spread == spread].groupby(["method", "width"], dropna=False):
+                draw_line(ax, summary, runs_of_line, metric, cost, WIDTH_COLORS.get(width, TEXT), runs_of_line.linestyle.iloc[0],
+                          error_bars=False, hollow=np.isnan(width))
+            draw_references(ax, summary, metric, cost, x_min, error_bars=False)
+            ax.set_xscale("log")
+            ax.set_xlim(x_min / 1.15, x_max * 1.5)
+    for ax, epochs in zip(axes[0], lengths):
+        ax.annotate(f"Judges trained for {epochs} epochs", (0, 1), xytext=(0, 24), xycoords="axes fraction", textcoords="offset points",
+                    fontsize=9.5, color=TEXT)
+    for ax in axes[-1]:
+        ax.set_xlabel(x_label, fontsize=8.5, color=TEXT)
+
+    entry = lambda marker, label: Line2D([], [], color=TEXT, marker=marker, linestyle="none", markersize=6.5, label=label)
+    reference_values = {method: get(summary, method, "-", metric, score, FIGURES[metric][0]) for method, (_, score, _) in REFERENCES.items()}
+    groups = {
+        "Plain Transolver": [Line2D([], [], color=TEXT, linewidth=2, marker=SIZE_MARKERS[size], label=label, **HOLLOW)
+                             for size, label in SIZE_LABELS.items() if size in set(runs["size"])],
+        "Weight-tied Transolver": [Line2D([], [], color=WIDTH_COLORS.get(width, TEXT), linewidth=2, label=f"width {width:.0f}")
+                                   for width in sorted(runs.width.dropna().unique())],
+        "Weight-tied: blocks in the cell": [entry(marker, str(blocks)) for blocks, marker in BLOCK_MARKERS.items() if blocks in set(runs.blocks)],
+        "Weight-tied: training": [Line2D([], [], color=TEXT, linewidth=2, linestyle=linestyle, label=label)
+                                  for linestyle, label in (("-", "deep supervision"), (HINGE_LINESTYLE, "+ contraction hinge"))
+                                  if HINGE_LINESTYLE in set(runs.linestyle)],
+        "Other methods": [handle for method, handle in zip(REFERENCES, reference_handles())
+                          if reference_values[method] is not None and not np.isnan(reference_values[method]["mean"])],
+    }
+    x, y = legend_anchor
+    for title, handles in groups.items():
+        if handles:
+            legend = fig.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=(x, y), frameon=False, fontsize=8,
+                                title_fontsize=8.5, alignment="left", borderaxespad=0)
+            legend.get_title().set_color(TEXT)
+            y -= (0.18 * (len(handles) + 1) + 0.2) / fig.get_figheight()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
 
 
 # ==========================================

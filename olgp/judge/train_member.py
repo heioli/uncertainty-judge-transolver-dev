@@ -1,8 +1,9 @@
 """
 Trains one member of an ensemble judge. The judge method (`judge.method`) sets the architecture:
 
-    ens_transolver   a Transolver of reduced size, data or training length
-    ens_recurrent    a weight-tied Transolver: a cell of blocks that is iterated (olgp/judge/recurrent_transolver.py)
+    ens_transolver        a Transolver of reduced size, data or training length
+    ens_recurrent         a weight-tied Transolver: a cell of blocks that is iterated (olgp/judge/recurrent_transolver.py)
+    ens_recurrent_hinge   the same weight-tied Transolver, trained with a contraction penalty (olgp/judge/contraction.py)
 
     python olgp/judge/train_member.py judge.size=tiny judge.data=all500 judge.epochs=500 judge.member=0
     python olgp/judge/train_member.py -m judge.size=tiny,small judge.epochs=500,100,20 judge.member=0,1,2,3,4
@@ -26,9 +27,12 @@ from olgp.baselines.transolver.src.model_dict import get_model
 from olgp.baselines.transolver.src.testloss import RelativeLpLoss
 from olgp.baselines.transolver.trainer import TransolverTrainer
 from olgp.judge.common import judge_seed, load_dataset, predict, rel_l2_per_sample, split_indices, train_indices
+from olgp.judge.contraction import jacobian_norm
 from olgp.judge.recurrent_transolver import RecurrentTransolver
 from olgp.normalize import StandardScaler
 from olgp.utils import atomic_save
+
+RECURRENT_METHODS = ("ens_recurrent", "ens_recurrent_hinge")  # the methods whose model is the weight-tied Transolver
 
 
 class CyclingSampler(Sampler):
@@ -56,7 +60,7 @@ class CyclingSampler(Sampler):
 def build_model(cfg):
     """The untrained network of a judge member, on the CPU: a weight-tied or a plain Transolver of size `cfg.problem.model`."""
     model = cfg.problem.model
-    if cfg.judge.method == "ens_recurrent":
+    if cfg.judge.method in RECURRENT_METHODS:
         return RecurrentTransolver(
             in_dim=model.d + model.fun_dim,
             n_hidden=model.n_hidden,
@@ -193,7 +197,7 @@ class RecurrentJudgeTrainer(JudgeTrainer):
     Training step: K is drawn uniformly from `min_iterations`..`iterations` (both in `judge.recurrent`), and the
     loss is sum_k w_k L(output after iteration k) over k = 1..K, with w_k = k / (1 + ... + K). The start z_0 is
     zero, or Gaussian noise if `judge.recurrent.z0_std` > 0. Validation and the saved predictions use all
-    `iterations` iterations from z_0 = 0.
+    `iterations` iterations from z_0 = 0. A subclass can add a term to the training loss with `penalty`.
     """
 
     def _build_model_impl(self):
@@ -205,9 +209,11 @@ class RecurrentJudgeTrainer(JudgeTrainer):
         if is_train:
             recurrent = self.cfg.judge.recurrent
             n_iterations = int(torch.randint(recurrent.min_iterations, recurrent.iterations + 1, ()))
-            outputs = self.model.forward_all(x, n_iterations, z0_std=recurrent.z0_std)
+            states = list(self.model.states(x, n_iterations, z0_std=recurrent.z0_std))
+            outputs = [self.model.head(z) for z in states]
             weight_sum = n_iterations * (n_iterations + 1) / 2
             loss = sum(k / weight_sum * self.loss_fn(output, y) for k, output in enumerate(outputs, start=1))
+            loss = loss + self.penalty(x, states[-1])
             loss.backward()
             if self.cfg.problem.training.max_grad_norm is not None:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.problem.training.max_grad_norm)
@@ -218,6 +224,10 @@ class RecurrentJudgeTrainer(JudgeTrainer):
             pred = self.model(x, None)
             loss = self.loss_fn(pred, y)
         return loss.item(), self.scaler_U.inverse(pred.cpu().detach()), self.scaler_U.inverse(y.cpu().detach())
+
+    def penalty(self, x, final_state):
+        """Added to the loss of a training step; `final_state` is the state after its last iteration. None here."""
+        return 0.0
 
     @torch.no_grad()
     def extra_meta(self, batch_size=10):
@@ -232,7 +242,37 @@ class RecurrentJudgeTrainer(JudgeTrainer):
         return {"rl2_test_per_iteration": [rel_l2_per_sample(output, truth).mean().item() for output in outputs]}
 
 
-TRAINERS = {"ens_transolver": JudgeTrainer, "ens_recurrent": RecurrentJudgeTrainer}
+class HingeRecurrentJudgeTrainer(RecurrentJudgeTrainer):
+    """RecurrentJudgeTrainer with a contraction penalty, so that the iteration converges when it is continued.
+
+    Every training step adds  weight * sum over its geometries of relu(sigma_max - threshold)^2  to the loss, where
+    sigma_max is the estimated largest singular value of the Jacobian of one iteration at the last iterate of the step
+    (olgp/judge/contraction.py; the values are in `judge.hinge`). Everything else is the training of ens_recurrent.
+    """
+
+    def _build_model_impl(self):
+        super()._build_model_impl()
+        self.sigma_max = []  # the estimates of the current epoch, one tensor per training step
+
+    def penalty(self, x, final_state):
+        hinge = self.cfg.judge.hinge
+        sigma_max = jacobian_norm(self.model, x, final_state, hinge.power_rounds, hinge.fd_step)
+        self.sigma_max.append(sigma_max.detach())
+        return hinge.weight * torch.relu(sigma_max - hinge.threshold).square().sum()
+
+    def run_epoch(self, loader, is_train: bool):
+        metrics = super().run_epoch(loader, is_train)
+        if is_train:  # the mean estimate of the epoch goes to the log and, as `train_sigma_max`, to the training history
+            metrics["sigma_max"] = torch.cat(self.sigma_max).mean().item()
+            self.sigma_max = []
+            self.logger.info(f"sigma_max of one iteration, mean over the training steps: {metrics['sigma_max']:.3f}")
+        return metrics
+
+    def resume_key(self):
+        return {**super().resume_key(), "hinge": OmegaConf.to_container(self.cfg.judge.hinge, resolve=True)}
+
+
+TRAINERS = {"ens_transolver": JudgeTrainer, "ens_recurrent": RecurrentJudgeTrainer, "ens_recurrent_hinge": HingeRecurrentJudgeTrainer}
 
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config_judge")

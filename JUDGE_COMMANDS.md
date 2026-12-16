@@ -26,7 +26,10 @@ A configuration is named `<size>__<data>__ep<epochs>`, for example `h64b2__all50
 |---|---|---|---|
 | `ens_transolver` (plain, the default everywhere) | `tiny`, `small`, `full` | `all500`, `rand125`, `central125`, `pool500`, `pool1500` | 20, 100, 500 |
 | `ens_recurrent` (weight-tied) | `h{16,32,64}b{1,2,4,8}` | `all500` | 20, 100, 500 |
-| `head_transolver`, `head_recurrent` (one member + variance head) | those of the members | those of the members | those of the members |
+| `ens_recurrent_hinge` (weight-tied, trained with the contraction hinge) | `h{16,32,64}b{1,2,4,8}` | `all500` | 20, 100, 500 |
+| `head_transolver`, `head_recurrent`, `head_recurrent_hinge` (one member + variance head) | those of the members | those of the members | those of the members |
+
+`ens_recurrent_hinge` differs from `ens_recurrent` only in its training loss, so the two methods have the same configuration names and can be compared one to one. Every command below that takes `ens_recurrent` also takes `ens_recurrent_hinge`.
 
 ## 1. Prepare (once)
 
@@ -48,6 +51,8 @@ DRY_RUN=1 METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh     # print 
 METHOD=ens_recurrent bash scripts/runai/run_naca_judge.sh               # all weight-tied judges
 bash scripts/runai/run_naca_judge.sh                                    # plain judges, tiny and small
 METHOD=ens_recurrent SIZES="h64b2" EPOCHS="500" bash scripts/runai/run_naca_judge.sh    # one configuration
+METHOD=ens_recurrent_hinge bash scripts/runai/run_naca_judge.sh                         # all weight-tied judges, with the hinge
+METHOD=ens_recurrent_hinge SIZES="h32b4" EPOCHS="100" bash scripts/runai/run_naca_judge.sh   # one configuration, with the hinge
 ```
 
 `SIZES`, `DATAS`, `EPOCHS`, `MEMBERS` and `ENSEMBLE` select a part of the grid.
@@ -109,7 +114,7 @@ All under `Out/Judge/Naca/`:
 | All metrics | `eval/results_long.csv` |
 | Tables | `report/main_table.md`, `report/main_table.tex`, `report/ablation_table.md` |
 | Metric plots per method | `report/<method>/{params,time}_<metric>.png` |
-| Plain and weight-tied judges together | `report/comparison/` |
+| All judges together, one row per spread (ensemble, variance head) | `report/comparison/` |
 | Field plots | `report/<method>/fields/<config>/sample_{25th,50th,75th}.png` |
 
 ## Optional

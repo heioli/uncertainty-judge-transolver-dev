@@ -4,7 +4,8 @@ Offline evaluation of judges and reference methods on common targets: the pretra
 A judge gives a mean g and a standard deviation sigma_g at every mesh point. Its scores for the target f_s are
     d = |f_s - g|,    sigma = sigma_g,    u = sqrt(d^2 + sigma_g^2),
 and the predictive distribution is N(f_s, score^2) ("raw") or N(f_s, a^2 score^2 + b^2) with a and b fitted on
-the validation split ("cal"). The mean is always the backbone's prediction.
+the validation split ("cal"). The mean is always the backbone's prediction, except for the reference methods MC
+Dropout, PNO and input perturbation: they predict the mean of their forward passes, and are scored on its error.
 
 A judge is trained without any backbone, so by default one judge (index 0) scores all five targets: the spread
 over targets then shows the variation between backbones, not that of retraining the judge. With --pairing own,
@@ -13,7 +14,7 @@ repetition k is member k of ensemble 0 with its estimated spread.
 
 Inputs, under Out/Judge/<Problem>/ (targets and references are written by prepare.py):
     targets/                               backbone predictions and the truth
-    references/<Method>/seed_<s>.pt        REEF-GP and LUNO-LA predictions
+    references/<Method>/seed_<s>.pt        predictions of REEF-GP, LUNO-LA and the methods of SAMPLING_METHODS
     runs/<method>/<config>/ensemble_<e>/   member_<k>/predictions.pt for an ensemble (combined here), or
                                            judge.pt = {"val": {"mean", "std"}, "test": {"mean", "std"}}
 Outputs: eval/rows/ (one file per method, configuration, target and judge index; reused unless --force) and
@@ -32,14 +33,15 @@ import pandas as pd
 import torch
 import yaml
 
-from olgp.judge.common import N_MEMBERS, SHARED_ENSEMBLE, TARGETS, backbone_dir, judge_root, load_cfg, load_ood_scores, load_targets, rel_l2_per_sample
+from olgp.judge.common import (N_MEMBERS, SAMPLING_METHODS, SHARED_ENSEMBLE, TARGETS, backbone_dir, judge_root, load_cfg, load_ood_scores,
+                               load_targets, rel_l2_per_sample)
 from olgp.judge.metrics import (calibrated_std, energy_score, ensemble_moments, fit_variance_calibration, judge_scores, ood_subsets,
                                 probabilistic_metrics, ranking_metrics)
 
 # One row is one number. `ensemble` is the index of the judge that scored the target, `members` the number of
 # ensemble members used; both are "-" where they do not apply, as are `score` and `calib` for costs and diagnostics.
 COLUMNS = ["method", "config", "target", "ensemble", "score", "members", "calib", "subset", "metric", "value"]
-REFERENCES = ("EnsJudge", "Disagree2", "Const", "REEFGP", "LA")
+REFERENCES = ("EnsJudge", "Disagree2", "Const", "REEFGP", "LA", *SAMPLING_METHODS)
 SMALLER_ENSEMBLES = (1, 2, 3)  # member counts evaluated next to the full ensemble (score u only)
 SPLITS = ("val", "test")
 THREADS_PER_JOB = 4  # CPU threads of each process with --jobs > 1; PyTorch's default makes the processes compete for the cores
@@ -171,6 +173,20 @@ def fitted_method_cost(name, seed, n_test, overrides):
             "eval_ms_per_sample": 1000 * recorded["eval_metrics"]["eval_time_avg_sec"] / n_test}
 
 
+def sampling_method_cost(name, seed, n_test, overrides):
+    """Cost of a method of SAMPLING_METHODS: its own backbone if it needs one (input perturbation trains nothing)."""
+    own_backbone = SAMPLING_METHODS[name]
+    method_overrides = [*overrides, *own_backbone]
+    cost = {"params": 0, "train_time_s": 0.0}
+    if own_backbone:
+        with open(os.path.join(backbone_dir(seed, method_overrides), "Benchmarks", "benchmarks_train.yaml")) as file:
+            train = yaml.safe_load(file)["metrics"]
+        cost = {"params": train["total_params"], "train_time_s": 60 * train["total_time_min"]}
+    with open(os.path.join(backbone_dir(None, method_overrides), "Benchmarks", f"benchmarks_eval_UQ_{name}.yaml")) as file:
+        eval_time = yaml.safe_load(file)["eval_metrics"]["eval_time_avg_sec"]
+    return {**cost, "eval_ms_per_sample": 1000 * eval_time / n_test}
+
+
 def reference_rows(name, target, f_all, y, subsets, device, root, overrides):
     """Rows of a reference method for one target, or None if it has no stored predictions."""
     f = f_all[target]
@@ -188,14 +204,15 @@ def reference_rows(name, target, f_all, y, subsets, device, root, overrides):
         zero = {split: torch.zeros_like(f[split]) for split in SPLITS}
         rows = score_rows(f, zero, y, subsets, device, "const", calibs=("cal",))
         cost = {}
-    else:  # REEF-GP or LUNO-LA: their own mean and std
+    else:  # REEF-GP, LUNO-LA or a sampling method: their own mean and std
         path = os.path.join(root, "references", name, f"seed_{target}.pt")
         if not os.path.exists(path):
             return None
         stored = torch.load(path, weights_only=True)
         mean, std = ({split: stored[split][key] for split in SPLITS} for key in ("mean", "std"))
         rows = score_rows(mean, std, y, subsets, device, "std")
-        cost = fitted_method_cost(name, target, len(y["test"]), overrides)
+        method_cost = sampling_method_cost if name in SAMPLING_METHODS else fitted_method_cost
+        cost = method_cost(name, target, len(y["test"]), overrides)
     return rows + scalar_rows({f"cost_{key}": value for key, value in cost.items()})
 
 

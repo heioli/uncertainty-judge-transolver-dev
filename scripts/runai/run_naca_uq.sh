@@ -1,14 +1,18 @@
 #!/bin/bash
 # Submits one RunAI job per UQ method (1 GPU each) for the Airfoil (NACA) dataset.
-# Each method loads the 5 pretrained standard backbones (seeds 0-4) itself, so the
-# backbones from scripts/runai/run_naca.sh must be finished first.
+# Each method loads 5 pretrained backbones (seeds 0-4) itself, so these must be finished first:
+#   reefgp ensemble la perturbation   bash scripts/runai/run_naca.sh
+#   mcdropout                         ABLATION=dropout bash scripts/runai/run_naca.sh
+#   pno                               ABLATION=pno bash scripts/runai/run_naca.sh
 #
 # Usage (from anywhere):
 #   bash scripts/runai/run_naca_uq.sh                  # reefgp ensemble la perturbation
 #   bash scripts/runai/run_naca_uq.sh reefgp la        # only some methods (e.g. to resubmit)
+#   bash scripts/runai/run_naca_uq.sh mcdropout pno    # the methods with their own backbones (not in the default)
 #   DRY_RUN=1 bash scripts/runai/run_naca_uq.sh        # print the jobs without submitting
 #
 # Outputs: $MY_WORK_DIR/Out/Baselines/transolver/Naca/ablation_standard/N_500/
+#          (mcdropout: ablation_dropout/dropout_0.1/N_500/, pno: ablation_pno/dropout_0.1/N_500/)
 #   seed_1/Benchmarks/benchmarks_eval_UQ_<Method>.yaml   (metrics, fit/eval time)
 #   seed_0/Benchmarks/<Method>_benchmark_data.pt         (data for the comparison figures)
 #   seed_<s>/Models/                                     (fitted GP / Laplace states)
@@ -45,8 +49,8 @@ fi
 # Validate all methods before submitting anything
 for METHOD in "${METHODS[@]}"; do
 	case $METHOD in
-		reefgp|ensemble|la|perturbation) ;;
-		*) echo "Unknown method '$METHOD'. Choose from: reefgp ensemble la perturbation"; exit 1 ;;
+		reefgp|ensemble|la|perturbation|mcdropout|pno) ;;
+		*) echo "Unknown method '$METHOD'. Choose from: reefgp ensemble la perturbation mcdropout pno"; exit 1 ;;
 	esac
 done
 
@@ -58,6 +62,8 @@ for METHOD in "${METHODS[@]}"; do
 		ensemble)     STEPS="python3 olgp/uq/uq_ensemble.py $HYDRA_ARGS" ;;
 		la)           STEPS="python3 olgp/uq/uq_la.py $HYDRA_ARGS" ;;
 		perturbation) STEPS="python3 olgp/uq/uq_perturbation.py $HYDRA_ARGS" ;;
+		mcdropout)    STEPS="python3 olgp/uq/uq_mcdropout.py $HYDRA_ARGS ablation=dropout problem.model.dropout=0.1" ;;
+		pno)          STEPS="python3 olgp/uq/uq_pno.py $HYDRA_ARGS ablation=pno problem.model.dropout=0.1" ;;
 	esac
 
 	MY_CMD="source $MY_HOME/miniforge3/etc/profile.d/conda.sh && \

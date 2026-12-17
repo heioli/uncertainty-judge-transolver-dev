@@ -33,7 +33,7 @@ A configuration is named `<size>__<data>__ep<epochs>`, for example `h64b2__all50
 
 ## 1. Prepare (once)
 
-Needs the trained backbones of seeds 0–4 and the fitted REEF-GP and LUNO-LA.
+Needs the trained backbones of seeds 0–4. The results of the other UQ methods (REEF-GP, LUNO-LA, MC Dropout, PNO, input perturbation; `scripts/runai/run_naca_uq.sh`) are included if they exist. After adding or rerunning one of them, repeat this step, delete its folder `Out/Judge/Naca/eval/rows/<method>/` if there is one, then run `evaluate` and `report`.
 
 ```bash
 python olgp/judge/prepare.py hydra.output_subdir=null

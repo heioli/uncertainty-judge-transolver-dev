@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
 
-from olgp.judge.common import judge_root, load_cfg
+from olgp.judge.common import SAMPLING_METHODS, judge_root, load_cfg
 from olgp.judge.evaluate import load_results
 
 # Table columns: metric -> (header, factor applied before printing)
@@ -43,6 +43,9 @@ REFERENCES = {
     "Disagree2": ("Disagreement with 1 backbone", "d", "X"),
     "LA": ("LUNO-LA", "std", "v"),
     "REEFGP": ("REEF-GP", "std", "D"),
+    "MCDropout": ("MC Dropout", "std", "P"),
+    "PNO": ("PNO", "std", "<"),
+    "Perturbation": ("Input perturbation", "std", "d"),
     "EnsJudge": ("Ensemble judge (4 backbones)", "u", "*"),
 }
 TO_BEAT = "EnsJudge"  # also drawn as a horizontal line in every figure: the reference that a judge should beat
@@ -60,10 +63,11 @@ FIGURES = {
 COST_AXES = {
     "params": ("cost_params", "Parameters of the uncertainty method",
                "Parameters: judge = all members · Ensemble judge / Disagreement = their 4 / 1 backbones · "
-               "REEF-GP = trained networks (+ 5 × 5k stored points) · LUNO-LA = 129 last-layer weights, untrained"),
+               "REEF-GP = trained networks (+ 5 × 5k stored points) · LUNO-LA = 129 last-layer weights, untrained · "
+               "MC Dropout, PNO = their own backbone · Input perturbation = none"),
     "time": ("cost_train_time_s", "Training time of the uncertainty method (s)",
              "Time on one A100: judge = all members · Ensemble judge / Disagreement = training of their 4 / 1 backbones · "
-             "REEF-GP, LUNO-LA = fit per backbone"),
+             "REEF-GP, LUNO-LA = fit per backbone · MC Dropout, PNO = training of their own backbone · Input perturbation = none"),
 }
 EPOCH_COLORS = {500: "#257de0", 100: "#f47230", 20: "#00b894"}  # a training length keeps its color in every figure
 SIZE_MARKERS = {"full": "o", "small": "s", "tiny": "^"}
@@ -75,9 +79,7 @@ HOLLOW = {"markersize": 6.5, "markerfacecolor": "white", "markeredgewidth": 1.6}
 WIDTH_COLORS = {16: "#257de0", 32: "#f47230", 64: "#00b894"}
 WIDTH_LINESTYLES = {16: ":", 32: "--", 64: "-"}
 BLOCK_MARKERS = {1: "p", 2: "^", 4: "s", 8: "o"}
-# Comparison figures: line style of an architecture (a method name without its spread); solid if it is not listed
-HINGE_LINESTYLE = "--"
-ARCHITECTURE_LINESTYLES = {"recurrent_hinge": HINGE_LINESTYLE}
+HINGE_WIDTH_COLORS = {16: "#9cc9f7", 32: "#fbbf9b", 64: "#8be0cd"}  # comparison figures: lighter shades for the contraction hinge
 COMPARISON_DATA = "all500"  # judge data setting of the comparison figures
 # Rows of the comparison figures: prefix of the method name -> (title of the row, name of these judges in the other rows)
 SPREAD_ROWS = {"ens": ("Ensemble of 5 members", "ensembles"), "head": ("One member + variance head", "single-member judges")}
@@ -196,11 +198,13 @@ def figure_caption(problem, metric, cost_axis, pairing, n_targets, judge_lines, 
     spread = "one judge scores all, so bars omit judge retraining" if pairing == "shared" else "each backbone has its own judge"
     bars = f"bars: std ({spread})" if error_bars else "their std is in the tables and in the figures of each method"
     return [
-        f"{problem} test set · every method scores the prediction of a pretrained Transolver backbone",
+        f"{problem} test set · the judges and the gray methods score the prediction of a pretrained Transolver backbone, with the exceptions below",
         f"Points: mean over {n_targets} backbones · {bars}",
         f"Metric: {meaning}{calibration}",
         r"Judge score: $u=\sqrt{(f-\bar{g})^2+\sigma_g^2}$ " + f"({judge_lines})",
         "Gray: Ensemble judge = other 4 backbones as g (solid line: its value, to beat) · Disagreement = |f − f'| · REEF-GP, LUNO-LA: own std",
+        "MC Dropout, PNO, Input perturbation: mean and std of 50 forward passes, evaluated on the error of that mean (not of the standard "
+        "backbone) · ↑ ↓: value outside the axis",
         COST_AXES[cost_axis][2],
     ]
 
@@ -255,26 +259,48 @@ def draw_line(ax, summary, runs, metric, cost, color, linestyle="-", error_bars=
         ax.plot([x], [y], marker=marker, color=color, zorder=4, **style)
 
 
-def draw_references(ax, summary, metric, cost, x_min=None, error_bars=True):
-    """The reference methods in gray: a point at their cost and, for those in REFERENCE_LINES, a horizontal line.
+def draw_references(axes, summary, metric, cost, x_min, error_bars=True):
+    """The reference methods in gray, in every panel: a point at their cost and, for those in REFERENCE_LINES, a horizontal line.
 
-    A method that costs less than x_min is drawn at x_min, with its cost written next to it.
+    A method that costs less than x_min is drawn at x_min, with its cost written next to it. The SAMPLING_METHODS do not
+    change the vertical axis: they have another prediction, whose error can be much larger. If their value is outside the
+    axis, they are drawn at its edge, with the value written next to them. So call this after everything else is drawn.
     """
-    calib = FIGURES[metric][0]
-    for method, (_, score, marker) in REFERENCES.items():
-        x, y = get(summary, method, "-", cost), get(summary, method, "-", metric, score, calib)
-        if y is None or np.isnan(y["mean"]):
-            continue
+    references = {}  # method -> (cost or None, mean, std)
+    for method, (_, score, _) in REFERENCES.items():
+        x, y = get(summary, method, "-", cost), get(summary, method, "-", metric, score, FIGURES[metric][0])
+        if y is not None and not np.isnan(y["mean"]):
+            references[method] = (None if x is None else x["mean"], y["mean"], y["std"])
+
+    def draw(ax, method, y_range=None):
+        x, y, std = references[method]
+        marker = REFERENCES[method][2]
         if method in REFERENCE_LINES:
-            ax.axhline(y["mean"], color=GRAY, linewidth=1.5, linestyle=REFERENCE_LINES[method], zorder=2)
+            ax.axhline(y, color=GRAY, linewidth=1.5, linestyle=REFERENCE_LINES[method], zorder=2)
         if marker is None or x is None:
-            continue
-        cheap = x_min is not None and x["mean"] < x_min
-        position = x_min if cheap else x["mean"]
-        ax.errorbar([position], [y["mean"]], yerr=[y["std"]] if error_bars else None, color=GRAY, marker=marker,
+            return
+        notes = [f"← {x:,.0f}"] if x < x_min else []
+        position = y
+        if y_range is not None and not y_range[0] <= y <= y_range[1]:
+            notes.append(f"{'↑' if y > y_range[1] else '↓'} {y:.3g}")
+            margin = 0.04 * (y_range[1] - y_range[0])
+            position = y_range[1] - margin if y > y_range[1] else y_range[0] + margin
+        ax.errorbar([max(x, x_min)], [position], yerr=[std] if error_bars and position == y else None, color=GRAY, marker=marker,
                     markersize=11 if marker == "*" else 7.5, markeredgecolor="white", markeredgewidth=1.2, capsize=2.5, elinewidth=1, zorder=5)
-        if cheap:
-            ax.annotate(f"← {x['mean']:,.0f}", (position, y["mean"]), xytext=(-4, 8), textcoords="offset points", fontsize=7, color=GRAY)
+        if notes:
+            below = y_range is not None and position > sum(y_range) / 2
+            ax.annotate(", ".join(notes), (max(x, x_min), position), xytext=(-4, -14 if below else 8), textcoords="offset points", fontsize=7, color=GRAY)
+
+    for ax in axes.flat:
+        for method in references:
+            if method not in SAMPLING_METHODS:
+                draw(ax, method)
+    y_range = axes.flat[0].get_ylim()  # shared by all panels
+    for ax in axes.flat:
+        for method in references:
+            if method in SAMPLING_METHODS:
+                draw(ax, method, y_range)
+    axes.flat[0].set_ylim(y_range)
 
 
 def marker_handles(runs):
@@ -317,32 +343,33 @@ def ablation_figure(summary, runs, metric, cost_axis, out_path, problem, pairing
     widths = sorted(runs.width.dropna().unique())
     caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "colored lines")
     fig, axes, legend_anchor = panel_figure(len(datas), caption)
-    axes = axes[0]
 
-    for ax, data in zip(axes, datas):
+    for ax, data in zip(axes[0], datas):
         for (epochs, width), runs_of_line in runs[runs.data == data].groupby(["epochs", "width"], dropna=False):
             draw_line(ax, summary, runs_of_line, metric, cost, EPOCH_COLORS.get(epochs, GRAY), WIDTH_LINESTYLES.get(width, "-"))
-        draw_references(ax, summary, metric, cost)
+    costs = [x["mean"] for x in (get(summary, method, "-", cost) for method in REFERENCES) if x is not None]
+    costs += [point[0] for point in (judge_point(summary, run, metric, cost) for run in runs.itertuples()) if point is not None]
+    draw_references(axes, summary, metric, cost, x_min=min(x for x in costs if x > 0) / 1.6)  # only a free method is drawn at the edge
 
     handles = [Line2D([], [], color=EPOCH_COLORS.get(epochs, GRAY), linewidth=2, label=f"Judge, {epochs} epochs")
                for epochs in sorted(runs.epochs.unique(), reverse=True)]
     handles += [Line2D([], [], color=TEXT, linewidth=2, linestyle=WIDTH_LINESTYLES.get(width, "-"), label=f"Width {width:.0f}") for width in widths]
     handles += marker_handles(runs) + reference_handles()
     titles = [f"Judge data: {data}" + (" (extra data)" if data.startswith("pool") else "") for data in datas]
-    finish_figure(fig, axes, titles, metric, cost_axis, handles, legend_anchor, out_path)
+    finish_figure(fig, axes[0], titles, metric, cost_axis, handles, legend_anchor, out_path)
 
 
 def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairing, n_targets, iterations):
     """All judge methods on the data setting COMPARISON_DATA: metric against the cost, one column per training length.
 
     A judge method is named <spread>_<architecture>. Each spread (SPREAD_ROWS) has its own row, in which the judges of
-    the other rows are repeated as gray dots. Weight-tied judges have one colored line per width with filled markers
-    (dashed if they were trained with the contraction hinge), the plain Transolvers one black line with hollow markers.
+    the other rows are repeated as gray dots. Weight-tied judges have one colored line per width with filled markers (in a
+    lighter shade if they were trained with the contraction hinge), the plain Transolvers one black line with hollow markers.
     """
     cost, x_label = COST_AXES[cost_axis][:2]
     runs = runs[runs.data == COMPARISON_DATA]
     names = runs.method.str.split("_", n=1)  # <spread>_<architecture>
-    runs = runs.assign(spread=names.str[0], linestyle=names.str[1].map(ARCHITECTURE_LINESTYLES).fillna("-"))
+    runs = runs.assign(spread=names.str[0], hinge=names.str[1] == "recurrent_hinge")
     lengths = sorted(runs.epochs.unique())
     spreads = [spread for spread in SPREAD_ROWS if spread in set(runs.spread)] + sorted(set(runs.spread) - set(SPREAD_ROWS))
     caption = figure_caption(problem, metric, cost_axis, pairing, n_targets, "black and colored lines", error_bars=False)
@@ -370,12 +397,12 @@ def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairi
                 point = judge_point(summary, run, metric, cost)
                 if point is not None:
                     ax.plot([point[0]], [point[1]], marker="o", markersize=5, color=FAINT, markeredgecolor="white", markeredgewidth=0.6, zorder=2.5)
-            for (_, width), runs_of_line in runs_of_panel[runs_of_panel.spread == spread].groupby(["method", "width"], dropna=False):
-                draw_line(ax, summary, runs_of_line, metric, cost, WIDTH_COLORS.get(width, TEXT), runs_of_line.linestyle.iloc[0],
-                          error_bars=False, hollow=np.isnan(width))
-            draw_references(ax, summary, metric, cost, x_min, error_bars=False)
+            for (_, hinge, width), runs_of_line in runs_of_panel[runs_of_panel.spread == spread].groupby(["method", "hinge", "width"], dropna=False):
+                colors = HINGE_WIDTH_COLORS if hinge else WIDTH_COLORS
+                draw_line(ax, summary, runs_of_line, metric, cost, colors.get(width, TEXT), error_bars=False, hollow=np.isnan(width))
             ax.set_xscale("log")
             ax.set_xlim(x_min / 1.15, x_max * 1.5)
+    draw_references(axes, summary, metric, cost, x_min, error_bars=False)
     for ax, epochs in zip(axes[0], lengths):
         ax.annotate(f"Judges trained for {epochs} epochs", (0, 1), xytext=(0, 24), xycoords="axes fraction", textcoords="offset points",
                     fontsize=9.5, color=TEXT)
@@ -384,15 +411,14 @@ def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairi
 
     entry = lambda marker, label: Line2D([], [], color=TEXT, marker=marker, linestyle="none", markersize=6.5, label=label)
     reference_values = {method: get(summary, method, "-", metric, score, FIGURES[metric][0]) for method, (_, score, _) in REFERENCES.items()}
+    width_handles = lambda runs, colors: [Line2D([], [], color=colors.get(width, TEXT), linewidth=2, label=f"width {width:.0f}")
+                                          for width in sorted(runs.width.dropna().unique())]
     groups = {
         "Plain Transolver": [Line2D([], [], color=TEXT, linewidth=2, marker=SIZE_MARKERS[size], label=label, **HOLLOW)
                              for size, label in SIZE_LABELS.items() if size in set(runs["size"])],
-        "Weight-tied Transolver": [Line2D([], [], color=WIDTH_COLORS.get(width, TEXT), linewidth=2, label=f"width {width:.0f}")
-                                   for width in sorted(runs.width.dropna().unique())],
+        "Weight-tied Transolver": width_handles(runs[~runs.hinge], WIDTH_COLORS),
+        "Weight-tied + contraction hinge": width_handles(runs[runs.hinge], HINGE_WIDTH_COLORS),
         "Weight-tied: blocks in the cell": [entry(marker, str(blocks)) for blocks, marker in BLOCK_MARKERS.items() if blocks in set(runs.blocks)],
-        "Weight-tied: training": [Line2D([], [], color=TEXT, linewidth=2, linestyle=linestyle, label=label)
-                                  for linestyle, label in (("-", "deep supervision"), (HINGE_LINESTYLE, "+ contraction hinge"))
-                                  if HINGE_LINESTYLE in set(runs.linestyle)],
         "Other methods": [handle for method, handle in zip(REFERENCES, reference_handles())
                           if reference_values[method] is not None and not np.isnan(reference_values[method]["mean"])],
     }

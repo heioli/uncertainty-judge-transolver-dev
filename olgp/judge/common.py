@@ -10,6 +10,14 @@ TARGETS = (0, 1, 2, 3, 4)  # seeds of the pretrained backbones that are judged
 N_MEMBERS = 5  # members of a judge ensemble
 SHARED_ENSEMBLE = 0  # index of the judge ensemble that scores every backbone
 
+# Reference methods whose mean and std come from stochastic forward passes -> overrides that select their backbone.
+# MC Dropout and PNO have their own backbones, trained with dropout; input perturbation uses the standard one.
+SAMPLING_METHODS = {
+    "MCDropout": ("ablation=dropout", "problem.model.dropout=0.1"),
+    "PNO": ("ablation=pno", "problem.model.dropout=0.1"),
+    "Perturbation": (),
+}
+
 
 def judge_seed(ensemble, member):
     """Training seed of a judge member; never a backbone seed."""

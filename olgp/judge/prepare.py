@@ -3,8 +3,8 @@ Run once before training or evaluating judges. Stores, under Out/Judge/<Problem>
 
     targets/      predictions of the pretrained backbones (seeds 0-4) on validation and test, and the truth
     splits/       MMD between all training geometries, needed by the central125 data setting
-    references/   mean and std of the fitted REEF-GP and LUNO-LA on validation and test, so that
-                  evaluate.py can calibrate them on validation like the judges
+    references/   mean and std of REEF-GP, LUNO-LA, MC Dropout, PNO and input perturbation on validation and test, so
+                  that evaluate.py can calibrate them on validation like the judges. A method that was not run is skipped
 
 Nothing is refitted and no result file of the original scripts is overwritten.
 
@@ -18,15 +18,21 @@ import warnings
 import hydra
 import numpy as np
 import torch
+from hydra.core.global_hydra import GlobalHydra
+from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig
 
 from olgp.baselines.transolver.evaluator import TransolverEvaluator
-from olgp.judge.common import TARGETS, judge_root, load_dataset, predict, rel_l2_per_sample, split_indices, train_mmd_path
+from olgp.judge.common import (SAMPLING_METHODS, TARGETS, backbone_dir, judge_root, load_cfg, load_dataset, predict, rel_l2_per_sample,
+                               split_indices, train_mmd_path)
 from olgp.preprocessing.ood.mmd import MMDComputer
 from olgp.uq.uq_la import UQLA
+from olgp.uq.uq_mcdropout import UQMCDropout
 from olgp.uq.uq_ours import UQREEFGP
+from olgp.uq.uq_perturbation import UQPerturbation
+from olgp.uq.uq_pno import UQPNO
 
-REFERENCE_METHODS = {"REEFGP": UQREEFGP, "LA": UQLA}
+REFERENCE_METHODS = {"REEFGP": UQREEFGP, "LA": UQLA, "MCDropout": UQMCDropout, "PNO": UQPNO, "Perturbation": UQPerturbation}
 
 
 def save_targets(cfg, out_dir):
@@ -59,33 +65,40 @@ def save_train_mmd(cfg, path):
     torch.save(mmd, path)
 
 
-def save_references(cfg, out_dir):
-    seed0_dir = os.path.join(cfg.workdir.base_path, cfg.ablation.subdir.replace(f"seed_{cfg.settings.random_seed}", f"seed_{TARGETS[0]}"))
-    for name, method_class in REFERENCE_METHODS.items():
-        stored_path = os.path.join(seed0_dir, "Benchmarks", f"{name}_benchmark_data.pt")
+def save_references(overrides, out_dir, methods=tuple(REFERENCE_METHODS)):
+    """Stores the predictions of the reference methods. overrides: Hydra overrides of the problem, as for backbone_dir."""
+    for name in methods:
+        method_overrides = [*overrides, *SAMPLING_METHODS.get(name, ())]
+        stored_path = os.path.join(backbone_dir(TARGETS[0], method_overrides), "Benchmarks", f"{name}_benchmark_data.pt")
         if not os.path.exists(stored_path):
-            print(f"{name}: not fitted, skipping")
+            print(f"{name}: not run, skipping")
             continue
+        stored = torch.load(stored_path, map_location="cpu", weights_only=False)["all"]
 
         mean, std = {}, {}  # per split: [seeds, N, P]
-        for split in ("val", "test"):
-            split_cfg = copy.deepcopy(cfg)
+        for split in ("val",) if name in SAMPLING_METHODS else ("val", "test"):
+            split_cfg = load_cfg("config_transolver", method_overrides)
             split_cfg.problem.inference.split = split
             split_cfg.problem.uq.fit = False  # load the stored fits
-            method = method_class(split_cfg, pretrained_no_class=TransolverEvaluator, seeds=list(TARGETS))
+            method = REFERENCE_METHODS[name](split_cfg, pretrained_no_class=TransolverEvaluator, seeds=list(TARGETS))
             method._load_base_evaluator()
+            for seed, evaluator in zip(TARGETS, method.evaluators):
+                evaluator.output_dir = backbone_dir(seed, method_overrides)  # the method's own backbone
             method._fit()
+            torch.manual_seed(0)
             method._evaluate()
             mean[split], std[split] = method.pred_mean.cpu(), method.pred_std.cpu()
 
-        # The test predictions must be the ones the original script stored
-        stored = torch.load(stored_path, map_location="cpu", weights_only=False)["all"]
-        print(f"{name}: largest difference to the stored test predictions: mean {np.abs(mean['test'].numpy() - stored['pred']).max():.2e}, "
-              f"std {np.abs(std['test'].numpy() - stored['std']).max():.2e}")
+        if name in SAMPLING_METHODS:  # another run would draw other samples, so keep the test predictions of the original script
+            mean["test"], std["test"] = torch.as_tensor(stored["pred"]), torch.as_tensor(stored["std"])
+            print(f"{name}: validation predictions computed, test predictions taken from {stored_path}")
+        else:  # the test predictions must be the ones the original script stored
+            print(f"{name}: largest difference to the stored test predictions: mean {np.abs(mean['test'].numpy() - stored['pred']).max():.2e}, "
+                  f"std {np.abs(std['test'].numpy() - stored['std']).max():.2e}")
 
         os.makedirs(os.path.join(out_dir, name), exist_ok=True)
         for i, seed in enumerate(TARGETS):
-            torch.save({split: {"mean": mean[split][i], "std": std[split][i]} for split in ("val", "test")},
+            torch.save({split: {"mean": mean[split][i].clone(), "std": std[split][i].clone()} for split in ("val", "test")},
                        os.path.join(out_dir, name, f"seed_{seed}.pt"))
 
 
@@ -97,7 +110,8 @@ def main(cfg: DictConfig):
         os.makedirs(os.path.join(root, folder), exist_ok=True)
     save_targets(cfg, os.path.join(root, "targets"))
     save_train_mmd(cfg, train_mmd_path(cfg))
-    save_references(cfg, os.path.join(root, "references"))
+    GlobalHydra.instance().clear()  # save_references composes the config of each method
+    save_references(HydraConfig.get().overrides.task, os.path.join(root, "references"))
     print(f"Saved to {root}")
 
 

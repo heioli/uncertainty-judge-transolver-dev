@@ -9,6 +9,7 @@ defaults:
 judge:
   # "ens_transolver": plain Transolvers | "ens_recurrent": weight-tied Transolvers |
   # "ens_recurrent_hinge": weight-tied Transolvers trained with the contraction penalty `hinge`
+  # With the suffix "_tol": the trained members of a weight-tied method, solved to `tolerance` (not trained, see olgp/judge/tolerance.py)
   method: "ens_transolver"
   size: "tiny"    # a key of `sizes`
   data: "all500"  # a key of `datas`
@@ -46,6 +47,11 @@ judge:
     iterations: 5      # K of validation and deployment
     min_iterations: 3  # a training step draws K uniformly from min_iterations..iterations
     z0_std: 0.0        # standard deviation of a random start z_0 in training (0: start at zero, as in validation and deployment)
+
+  # Methods with the suffix "_tol" only (olgp/judge/tolerance.py): trained weight-tied members, solved to tolerance instead of K iterations
+  tolerance:
+    threshold: 1.0e-3   # a geometry stops at the first k with ||z_k - z_{k-1}|| / ||z_k|| <= threshold
+    max_iterations: 20  # ... and at this k otherwise
 
   # ens_recurrent_hinge only: every training step adds  weight * relu(sigma_max - threshold)^2  per geometry to the loss.
   # sigma_max: largest singular value of the Jacobian of one iteration, d z_{k+1} / d z_k, at the last iterate of the step

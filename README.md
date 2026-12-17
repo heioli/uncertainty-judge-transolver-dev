@@ -153,6 +153,7 @@ The training command is the whole 3 x 3 x 3 grid (135 runs, one after the other;
 | `train_member.py` | Trains one judge member |
 | `recurrent_transolver.py` | The weight-tied Transolver of the `ens_recurrent` judges |
 | `contraction.py` | The contraction penalty of the `ens_recurrent_hinge` judges |
+| `tolerance.py` | Solves trained weight-tied members to tolerance instead of a fixed number of iterations (`ens_recurrent_hinge_tol`) |
 | `single.py`, `spreads.py` | Single-network judges: one trained member with an estimated spread |
 | `metrics.py` | Judge scores, calibration, metrics |
 | `evaluate.py` | Evaluates stored judges and reference methods into `eval/results_long.csv` |
@@ -194,6 +195,13 @@ METHOD=ens_recurrent_hinge bash scripts/runai/run_naca_judge.sh   # all 12 sizes
 ```
 
 In a scratch run of `h32b4` for 100 epochs (one seed), the hinge member had 4.52 % test rL2 at `K = 5` and 4.51 % at `K = 100`, and every test geometry settled within 7 iterations; the five `ens_recurrent` members have 5.1–14.2 % at `K = 5`.
+
+**Weight-tied judges solved to tolerance (`ens_recurrent_hinge_tol`).** A weight-tied judge runs `K = 5` iterations by default. `olgp/judge/tolerance.py` evaluates the trained `ens_recurrent_hinge` members again with a stopping rule, without retraining: from `z_0 = 0`, a geometry stops at the first `k` with `||z_k - z_{k-1}|| / ||z_k|| <= threshold`, and at `k = max_iterations` otherwise (`judge.tolerance` of `configs/config_judge.yaml`: threshold `1e-3`, at most 20 iterations). The checkpoint is the one chosen in training with `K = 5`. The members are stored like trained ones under the method name with the suffix `_tol`, so every later step reads them like any other method; `report.py` plots them against the same judges with `K = 5` in `report/tolerance/` (they are not in `report/comparison/`), and its ablation table lists their mean number of iterations.
+
+```bash
+python -m olgp.judge.tolerance                                   # every trained member of ens_recurrent_hinge
+python -m olgp.judge.tolerance --configs h64b2__all500__ep500    # one configuration
+```
 
 **Single-network judges (`head_transolver`, `head_recurrent`, `head_recurrent_hinge`).** An ensemble judge needs 5 trained members to get `sigma_g`. A single-network judge uses one trained member for `g` and estimates `sigma_g` from that member alone; no member is retrained. The estimators are in `olgp/judge/spreads.py`, their settings in `judge.spreads` of `configs/config_judge.yaml`. The first one, `head`, is a small MLP on the member's final hidden state at a mesh point, trained with the Gaussian negative log-likelihood on the member's own errors on its training samples (about 5 s per member, 8,385 added parameters at width 64).
 

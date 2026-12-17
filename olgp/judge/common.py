@@ -1,5 +1,6 @@
 """Shared helpers of the judge benchmark: configs, folders, data splits and prediction."""
 import os
+import time
 
 import torch
 from hydra import compose, initialize_config_dir
@@ -9,6 +10,7 @@ CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.pat
 TARGETS = (0, 1, 2, 3, 4)  # seeds of the pretrained backbones that are judged
 N_MEMBERS = 5  # members of a judge ensemble
 SHARED_ENSEMBLE = 0  # index of the judge ensemble that scores every backbone
+TOLERANCE_SUFFIX = "_tol"  # <method>_tol: the trained members of a weight-tied method, solved to tolerance (olgp/judge/tolerance.py)
 
 # Reference methods whose mean and std come from stochastic forward passes -> overrides that select their backbone.
 # MC Dropout and PNO have their own backbones, trained with dropout; input perturbation uses the standard one.
@@ -135,6 +137,22 @@ def predict(model, scaler_X, scaler_U, X, device, batch_size=10):
         x = scaler_X.transform(X[i:i + batch_size].to(device))
         out.append(scaler_U.inverse(model(x, None)).squeeze(-1).cpu())
     return torch.cat(out)
+
+
+@torch.no_grad()
+def latency_ms(model, scaler_X, X, device, n_samples=50):
+    """Forward time per sample of X (batch size 1), after a warm-up."""
+    X = scaler_X.transform(X[:n_samples].to(device))
+    for x in X[:5]:
+        model(x[None], None)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    start = time.time()
+    for x in X:
+        model(x[None], None)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    return 1000 * (time.time() - start) / len(X)
 
 
 def rel_l2_per_sample(pred, truth):

@@ -9,6 +9,8 @@ Outputs, under Out/Judge/<Problem>/report/:
     comparison/params_<metric>.png    all judge methods in one figure (data all500): one row per way to get the spread
                                       (ensemble, variance head), one column per training length
     comparison/time_<metric>.png
+    tolerance/<metric>.png            judges solved to tolerance (methods with the suffix "_tol", not in comparison/)
+                                      against the same judges with a fixed number of iterations (data all500)
 
 Usage:
     python olgp/judge/report.py                                   # judges with all500 / ep500 in the main table
@@ -27,8 +29,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 
-from olgp.judge.common import SAMPLING_METHODS, judge_root, load_cfg
+from olgp.judge.common import SAMPLING_METHODS, TOLERANCE_SUFFIX, judge_root, load_cfg
 from olgp.judge.evaluate import load_results
 
 # Table columns: metric -> (header, factor applied before printing)
@@ -108,10 +111,11 @@ def get(summary, method, config, metric, score="-", calib="-"):
 
 
 def judge_runs(summary):
-    """One row per evaluated judge configuration: method, config, size, data, epochs, and for the weight-tied sizes
-    h<width>b<blocks> the width and the number of blocks (NaN for the other sizes)."""
+    """One row per evaluated judge configuration: method, config, size, data, epochs, whether it is solved to tolerance,
+    and for the weight-tied sizes h<width>b<blocks> the width and the number of blocks (NaN for the other sizes)."""
     runs = summary.index.to_frame(index=False)[["method", "config"]].drop_duplicates()
     runs = runs[~runs.method.isin(REFERENCES)]
+    runs = runs.assign(tolerance=runs.method.str.endswith(TOLERANCE_SUFFIX))
     parts = runs.config.str.split("__", expand=True).reindex(columns=range(3))
     runs = runs.assign(size=parts[0], data=parts[1], epochs=pd.to_numeric(parts[2].str[2:]))
     weight_tied = runs["size"].str.extract(r"^h(?P<width>\d+)b(?P<blocks>\d+)$").astype(float)
@@ -153,8 +157,12 @@ def main_table(summary, runs, main_configs):
 
 
 def ablation_table(summary, runs):
-    """Every judge configuration: how good the judge itself is, then how well its scores work."""
-    header = ["Method", "Size", "Data", "Epochs", "Parameters", "Member rL2 (%)", "Error corr.", "NLL raw", "NLL cal", "CRPS cal (1e-4)",
+    """Every judge configuration: how good the judge itself is, then how well its scores work.
+
+    "Iterations" and "At K_max" exist for the judges solved to tolerance: the mean number of iterations of a test
+    geometry, and the share of the test geometries that reach the cap.
+    """
+    header = ["Method", "Size", "Data", "Epochs", "Parameters", "Member rL2 (%)", "Iterations", "At K_max (%)", "Error corr.", "NLL raw", "NLL cal", "CRPS cal (1e-4)",
               "Spearman, points", "Spearman, samples", "AURC, samples (1e-2)", "nAURC, samples", "nAURC, d only", "nAURC, sigma only",
               "Training (s)", "Targets"]
     rows = []
@@ -162,7 +170,7 @@ def ablation_table(summary, runs):
         value = lambda metric, score="-", calib="-": get(summary, run.method, run.config, metric, score, calib)
         rows.append([
             run.method, run.size, run.data, str(run.epochs), cell(value("cost_params")),
-            cell(value("member_rL2"), 1e2), cell(value("error_corr")),
+            cell(value("member_rL2"), 1e2), cell(value("iterations")), cell(value("iterations_at_cap"), 1e2), cell(value("error_corr")),
             cell(value("nll", "u", "raw")), cell(value("nll", "u", "cal")), cell(value("crps", "u", "cal"), 1e4),
             cell(value("point_spearman", "u", "raw")), cell(value("sample_spearman", "u", "raw")),
             cell(value("sample_aurc", "u", "raw"), 1e2), cell(value("sample_naurc", "u", "raw")),
@@ -433,6 +441,54 @@ def comparison_figure(summary, runs, metric, cost_axis, out_path, problem, pairi
     plt.close(fig)
 
 
+def tolerance_figure(summary, runs, metric, out_path, problem, n_targets, iterations, tolerance):
+    """Judges solved to tolerance (vertical) against the same judges with a fixed number of iterations (horizontal).
+
+    One point per configuration on the data setting COMPARISON_DATA, one row per method, one column per training length.
+    `iterations` and `tolerance` are the config's values for the labels: K, and the block `judge.tolerance`.
+    """
+    calib, label, meaning = FIGURES[metric]
+    name, direction = label.split(" (")  # "NLL", "lower is better)"
+    runs = runs[runs.tolerance & (runs.data == COMPARISON_DATA)]
+    methods, lengths = sorted(runs.method.unique()), sorted(runs.epochs.unique())
+    caption = [
+        f"{problem} test set · one point per judge configuration, mean over {n_targets} backbones · judge data: {COMPARISON_DATA}",
+        f"Metric: {meaning}" + (" · calibrated on validation" if calib == "cal" else ""),
+        f"To tolerance: the same trained judge, each geometry iterated until its state changes by less than {tolerance.threshold:g} "
+        f"(relative), at most {tolerance.max_iterations} times",
+        f"{'Below' if direction.startswith('lower') else 'Above'} the diagonal, solving to tolerance is better",
+    ]
+    fig, axes, legend_anchor = panel_figure(len(lengths), caption, n_rows=len(methods))
+
+    values = []
+    for row, method in zip(axes, methods):
+        for ax, epochs in zip(row, lengths):
+            ax.axline((0, 0), slope=1, color=GRAY, linewidth=1, zorder=2)
+            for run in runs[(runs.method == method) & (runs.epochs == epochs)].itertuples():
+                fixed = get(summary, method.removesuffix(TOLERANCE_SUFFIX), run.config, metric, "u", calib)
+                solved = get(summary, method, run.config, metric, "u", calib)
+                if fixed is not None and solved is not None:
+                    ax.plot([fixed["mean"]], [solved["mean"]], marker=marker_of(run), color=WIDTH_COLORS.get(run.width, TEXT),
+                            markersize=7, markeredgecolor="white", markeredgewidth=0.8, zorder=3)
+                    values += [fixed["mean"], solved["mean"]]
+            ax.set_title(f"{method.removesuffix(TOLERANCE_SUFFIX)}, {epochs} epochs", fontsize=9, color=TEXT, loc="left")
+        row[0].set_ylabel(f"{name}: to tolerance", fontsize=8.5, color=TEXT)
+    margin = 0.05 * (max(values) - min(values))
+    limits = (min(values) - margin, max(values) + margin)
+    ticks = [t for t in MaxNLocator(5).tick_values(*limits) if min(values) <= t <= max(values)]  # not at the edge: labels of neighbors would touch
+    for ax in axes.flat:
+        ax.set(xlim=limits, ylim=limits, xticks=ticks, yticks=ticks)
+    for ax in axes[-1]:
+        ax.set_xlabel(f"{name}: fixed K = {iterations}", fontsize=8.5, color=TEXT)
+
+    handles = [Line2D([], [], color=WIDTH_COLORS.get(width, TEXT), marker="o", linestyle="none", markersize=6.5, label=f"Width {width:.0f}")
+               for width in sorted(runs.width.unique())]
+    handles += marker_handles(runs) + [Line2D([], [], color=GRAY, linewidth=1, label="No difference")]
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=legend_anchor, frameon=False, fontsize=8)
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
 # ==========================================
 # Main
 # ==========================================
@@ -466,11 +522,18 @@ def main():
         for metric, cost_axis in figures:
             out_path = os.path.join(out_dir, method, f"{cost_axis}_{metric}.png")
             ablation_figure(summary, runs_of_method, metric, cost_axis, out_path, cfg.problem.name, args.pairing, n_targets)
-    if runs.method.nunique() > 1:
+    fixed_k_runs = runs[~runs.tolerance]
+    if fixed_k_runs.method.nunique() > 1:
         os.makedirs(os.path.join(out_dir, "comparison"), exist_ok=True)
         for metric, cost_axis in figures:
             out_path = os.path.join(out_dir, "comparison", f"{cost_axis}_{metric}.png")
-            comparison_figure(summary, runs, metric, cost_axis, out_path, cfg.problem.name, args.pairing, n_targets, cfg.judge.recurrent.iterations)
+            comparison_figure(summary, fixed_k_runs, metric, cost_axis, out_path, cfg.problem.name, args.pairing, n_targets,
+                              cfg.judge.recurrent.iterations)
+    if (runs.tolerance & (runs.data == COMPARISON_DATA)).any():
+        os.makedirs(os.path.join(out_dir, "tolerance"), exist_ok=True)
+        for metric in FIGURES:
+            out_path = os.path.join(out_dir, "tolerance", f"{metric}.png")
+            tolerance_figure(summary, runs, metric, out_path, cfg.problem.name, n_targets, cfg.judge.recurrent.iterations, cfg.judge.tolerance)
     print(f"\nTables and figures saved to: {out_dir}")
 
 

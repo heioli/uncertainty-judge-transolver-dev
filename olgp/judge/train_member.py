@@ -5,6 +5,8 @@ Trains one member of an ensemble judge. The judge method (`judge.method`) sets t
     ens_recurrent         a weight-tied Transolver: a cell of blocks that is iterated (olgp/judge/recurrent_transolver.py)
     ens_recurrent_hinge   the same weight-tied Transolver, trained with a contraction penalty (olgp/judge/contraction.py)
 
+A method with the suffix "_tol" is not trained: olgp/judge/tolerance.py derives it from the trained members.
+
     python olgp/judge/train_member.py judge.size=tiny judge.data=all500 judge.epochs=500 judge.member=0
     python olgp/judge/train_member.py -m judge.size=tiny,small judge.epochs=500,100,20 judge.member=0,1,2,3,4
     python olgp/judge/train_member.py judge.method=ens_recurrent judge.size=h16b2 judge.epochs=20 judge.member=0
@@ -16,7 +18,6 @@ training state (Models/last.pth, see BaselineTrainer).
 Output: Out/Judge/<Problem>/runs/<method>/<size>__<data>__ep<epochs>/ensemble_<e>/member_<k>/
 """
 import os
-import time
 
 import hydra
 import torch
@@ -26,7 +27,7 @@ from torch.utils.data import DataLoader, Sampler, TensorDataset
 from olgp.baselines.transolver.src.model_dict import get_model
 from olgp.baselines.transolver.src.testloss import RelativeLpLoss
 from olgp.baselines.transolver.trainer import TransolverTrainer
-from olgp.judge.common import judge_seed, load_dataset, predict, rel_l2_per_sample, split_indices, train_indices
+from olgp.judge.common import TOLERANCE_SUFFIX, judge_seed, latency_ms, load_dataset, predict, rel_l2_per_sample, split_indices, train_indices
 from olgp.judge.contraction import jacobian_norm
 from olgp.judge.recurrent_transolver import RecurrentTransolver
 from olgp.normalize import StandardScaler
@@ -58,9 +59,13 @@ class CyclingSampler(Sampler):
 
 
 def build_model(cfg):
-    """The untrained network of a judge member, on the CPU: a weight-tied or a plain Transolver of size `cfg.problem.model`."""
+    """The untrained network of a judge member, on the CPU: a weight-tied or a plain Transolver of size `cfg.problem.model`.
+
+    For a method with TOLERANCE_SUFFIX, the weight-tied Transolver solves to `cfg.judge.tolerance` in its forward pass.
+    """
     model = cfg.problem.model
-    if cfg.judge.method in RECURRENT_METHODS:
+    solves_to_tolerance = cfg.judge.method.endswith(TOLERANCE_SUFFIX)
+    if cfg.judge.method.removesuffix(TOLERANCE_SUFFIX) in RECURRENT_METHODS:
         return RecurrentTransolver(
             in_dim=model.d + model.fun_dim,
             n_hidden=model.n_hidden,
@@ -72,6 +77,8 @@ def build_model(cfg):
             mlp_ratio=model.mlp_ratio,
             act=model.act,
             dropout=model.dropout,
+            tolerance=cfg.judge.tolerance.threshold if solves_to_tolerance else None,
+            max_iterations=cfg.judge.tolerance.max_iterations if solves_to_tolerance else None,
         )
     return get_model("Transolver_Irregular_Mesh")(  # as in TransolverTrainer
         space_dim=model.d,
@@ -160,7 +167,7 @@ class JudgeTrainer(TransolverTrainer):
             "seed": int(self.cfg.settings.random_seed),
             "params": sum(p.numel() for p in self.model.parameters()),
             "train_time_s": sum(epoch["time_s"] for epoch in self.history),
-            "eval_ms_per_sample": self.latency_ms(),
+            "eval_ms_per_sample": latency_ms(self.model, self.scaler_X, self.eval_inputs["test"], self.device),
             "epochs_run": len(self.history),
             "best_epoch": val_curve.index(min(val_curve)),
             "rl2_val": rl2["val"],
@@ -174,21 +181,6 @@ class JudgeTrainer(TransolverTrainer):
     def extra_meta(self):
         """Further entries of the saved `meta`, for the trainers of other judge methods."""
         return {}
-
-    @torch.no_grad()
-    def latency_ms(self, n_samples=50):
-        """Forward time per test sample (batch size 1), after a warm-up."""
-        X = self.scaler_X.transform(self.eval_inputs["test"][:n_samples].to(self.device))
-        for x in X[:5]:
-            self.model(x[None], None)
-        if self.device.type == "cuda":
-            torch.cuda.synchronize()
-        start = time.time()
-        for x in X:
-            self.model(x[None], None)
-        if self.device.type == "cuda":
-            torch.cuda.synchronize()
-        return 1000 * (time.time() - start) / len(X)
 
 
 class RecurrentJudgeTrainer(JudgeTrainer):

@@ -4,7 +4,8 @@ Checks of the judge benchmark's evaluation code. Run after prepare.py:
     python -m olgp.judge.selfcheck
 
 1. Synthetic checks of the ranking metrics, the calibration and the training sampler.
-2. Checks of the weight-tied Transolver (the model of the ens_recurrent judges).
+2. Checks of the weight-tied Transolver (the model of the ens_recurrent judges), with a fixed number of iterations
+   and solved to tolerance.
 3. Checks of the contraction penalty of the ens_recurrent_hinge judges: its value and its gradient.
 4. Checks of the single-network judges: the final hidden states and the variance head.
 5. Reproduction checks: the offline metric path must return the numbers that the REEF-GP scripts stored for
@@ -81,6 +82,18 @@ def recurrent_checks():
         check(f"recurrent forward is the output of iteration {iterations}", len(outputs) == iterations and torch.equal(model(x, None), outputs[-1]))
         check("recurrent forward is deterministic from z_0 = 0", torch.equal(model(x, None), model(x, None)))
         check("a random start changes the output", not torch.equal(model.forward_all(x, z0_std=0.1)[-1], outputs[-1]))
+
+        # Solving to tolerance (the methods with the suffix "_tol"), with the same weights
+        solver = copy.deepcopy(model)
+        solver.tolerance, solver.max_iterations = 0.0, iterations
+        check(f"tolerance 0 with at most {iterations} iterations is the forward pass with {iterations} iterations", torch.equal(solver(x, None), outputs[-1]))
+        solver.tolerance, solver.max_iterations = 1e-3, 20
+        states, counts = solver.solve(x)
+        alone = [solver.solve(x[i:i + 1]) for i in range(len(x))]
+        check("solving to tolerance: a batch gives the state and the iterations of each geometry alone",
+              all(torch.allclose(states[i], state[0], atol=1e-6) and counts[i] == count[0] for i, (state, count) in enumerate(alone)),
+              f"(iterations {counts.tolist()})")
+        check("solving to tolerance: between 2 and max_iterations iterations", 2 <= counts.min() and counts.max() <= 20)
 
     sum(output.square().mean() for output in model.train().forward_all(x, n_iterations=3, z0_std=0.1)).backward()
     check("a deep-supervised training step gives a finite gradient for every parameter",

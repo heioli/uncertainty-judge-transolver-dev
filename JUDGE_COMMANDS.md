@@ -9,6 +9,7 @@ cd /scratch/cvlab/home/oheinima/projects/uncertainty_estimation/uncertainty_judg
 conda activate reefgp
 export PYTHONPATH=$PWD
 
+python -m olgp.judge.tolerance                              # optional: the hinge members solved to tolerance (ens_recurrent_hinge_tol)
 python -m olgp.judge.single                                 # single-network judges (variance head) for the new members
 python -m olgp.judge.evaluate --jobs 4                      # metrics; only configurations not evaluated yet
 python -m olgp.judge.report                                 # tables and metric plots, all configurations
@@ -27,7 +28,8 @@ A configuration is named `<size>__<data>__ep<epochs>`, for example `h64b2__all50
 | `ens_transolver` (plain, the default everywhere) | `tiny`, `small`, `full` | `all500`, `rand125`, `central125`, `pool500`, `pool1500` | 20, 100, 500 |
 | `ens_recurrent` (weight-tied) | `h{16,32,64}b{1,2,4,8}` | `all500` | 20, 100, 500 |
 | `ens_recurrent_hinge` (weight-tied, trained with the contraction hinge) | `h{16,32,64}b{1,2,4,8}` | `all500` | 20, 100, 500 |
-| `head_transolver`, `head_recurrent`, `head_recurrent_hinge` (one member + variance head) | those of the members | those of the members | those of the members |
+| `ens_recurrent_hinge_tol` (the `ens_recurrent_hinge` members, solved to tolerance; not trained) | those of the members | those of the members | those of the members |
+| `head_transolver`, `head_recurrent`, `head_recurrent_hinge`, `head_recurrent_hinge_tol` (one member + variance head) | those of the members | those of the members | those of the members |
 
 `ens_recurrent_hinge` differs from `ens_recurrent` only in its training loss, so the two methods have the same configuration names and can be compared one to one. Every command below that takes `ens_recurrent` also takes `ens_recurrent_hinge`.
 
@@ -77,6 +79,21 @@ python -m olgp.judge.single --force                                             
 
 The judges appear as methods `head_transolver` and `head_recurrent`, with the configuration names of their members. Judge `k` is member `k` of ensemble 0: by default judge 0 scores all 5 backbones, and `--pairing own` (see "Optional") lets judge `s` score backbone `s`. After refitting, delete `Out/Judge/Naca/eval/rows/head_*/<config>/` before evaluating.
 
+## 2c. Tolerance solve (optional)
+
+By default a weight-tied judge runs `K = 5` iterations. This step evaluates the trained `ens_recurrent_hinge` members again with a stopping rule: a geometry stops at the first iteration `k` with `||z_k - z_{k-1}|| / ||z_k|| <= 1e-3`, and after 20 iterations otherwise (`judge.tolerance` in `configs/config_judge.yaml`). Nothing is retrained; it takes a few seconds per member. Finished members are skipped.
+
+```bash
+python -m olgp.judge.tolerance                                                       # every trained member of ens_recurrent_hinge
+python -m olgp.judge.tolerance --configs h64b2__all500__ep500                        # one configuration
+python -m olgp.judge.tolerance --force judge.tolerance.threshold=1e-2                # solve again, with another threshold
+python -m olgp.judge.tolerance --force judge.tolerance.max_iterations=10             # solve again, with another cap
+```
+
+The result is the method `ens_recurrent_hinge_tol`, with the configuration names of its members. Every command that takes `ens_recurrent_hinge` also takes it, `single` adds `head_recurrent_hinge_tol`, and `report` plots both against the same judges with `K = 5` in `report/tolerance/` (they are not in `report/comparison/`). The columns "Iterations" and "At K_max (%)" of `report/ablation_table.md` give the mean number of iterations of a test geometry and the share of test geometries that reach the cap.
+
+After solving again with `--force`, refit the heads with `python -m olgp.judge.single --method ens_recurrent_hinge_tol --force` and delete `Out/Judge/Naca/eval/rows/*_recurrent_hinge_tol/` before evaluating. A threshold or cap given on the command line must also be given to `single` (it rebuilds the member), and to `report` for the figure caption.
+
 ## 3. Evaluate
 
 ```bash
@@ -110,11 +127,13 @@ All under `Out/Judge/Naca/`:
 | Content | Location |
 |---|---|
 | Trained members | `runs/<method>/<config>/ensemble_0/member_<k>/` |
+| Members solved to tolerance | `runs/<method>_tol/<config>/ensemble_0/member_<k>/` |
 | Single-network judges | `runs/head_<architecture>/<config>/ensemble_<k>/judge.pt` |
 | All metrics | `eval/results_long.csv` |
 | Tables | `report/main_table.md`, `report/main_table.tex`, `report/ablation_table.md` |
 | Metric plots per method | `report/<method>/{params,time}_<metric>.png` |
 | All judges together, one row per spread (ensemble, variance head) | `report/comparison/` |
+| Judges solved to tolerance against the same judges with fixed `K` | `report/tolerance/` |
 | Field plots | `report/<method>/fields/<config>/sample_{25th,50th,75th}.png` |
 
 ## Optional

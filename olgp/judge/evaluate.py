@@ -17,6 +17,7 @@ Inputs, under Out/Judge/<Problem>/ (targets and references are written by prepar
     references/<Method>/seed_<s>.pt        predictions of REEF-GP, LUNO-LA and the methods of SAMPLING_METHODS
     runs/<method>/<config>/ensemble_<e>/   member_<k>/predictions.pt for an ensemble (combined here), or
                                            judge.pt = {"val": {"mean", "std"}, "test": {"mean", "std"}}
+                                           (trained members, or those of tolerance.py: <method>_tol)
 Outputs: eval/rows/ (one file per method, configuration, target and judge index; reused unless --force) and
 eval/results_long.csv with the columns of COLUMNS.
 
@@ -135,6 +136,8 @@ def stored_judge_rows(run_dir, f, y, subsets, device):
         runs = [torch.load(path, weights_only=True) for path in member_paths]
         rows = ensemble_rows(f, y, {split: torch.stack([run[split] for run in runs]) for split in SPLITS}, subsets, device)
         cost = {key: sum(run["meta"][key] for run in runs) for key in ("params", "train_time_s", "eval_ms_per_sample")}
+        if "iterations" in runs[0]["meta"]:  # members solved to tolerance (olgp/judge/tolerance.py): mean over the members
+            rows += scalar_rows({key: sum(run["meta"][key] for run in runs) / len(runs) for key in ("iterations", "iterations_at_cap")}, len(runs))
     else:
         return None
     return rows + scalar_rows({f"cost_{key}": cost[key] for key in ("params", "train_time_s", "eval_ms_per_sample") if key in cost})

@@ -4,6 +4,7 @@ import torch.nn as nn
 from timm.layers import trunc_normal_
 
 from olgp.baselines.transolver.src.Transolver_Irregular_Mesh import MLP, Transolver_block
+from olgp.judge.contraction import norm_per_geometry
 
 
 class RecurrentTransolver(nn.Module):
@@ -14,11 +15,17 @@ class RecurrentTransolver(nn.Module):
 
     The encoder, the blocks of the cell and the head are those of the Transolver. `merge` is the only new layer:
     it maps the concatenation of the state and the features back to the width of the blocks.
+
+    K is `n_iterations`. If a `tolerance` is given, the forward pass instead iterates each geometry until its state
+    changes by less than the tolerance, for at most `max_iterations` iterations (see `solve`).
     """
 
-    def __init__(self, in_dim, n_hidden, n_blocks, n_head, slice_num, n_iterations, out_dim=1, mlp_ratio=1, act="gelu", dropout=0.0):
+    def __init__(self, in_dim, n_hidden, n_blocks, n_head, slice_num, n_iterations, out_dim=1, mlp_ratio=1, act="gelu", dropout=0.0,
+                 tolerance=None, max_iterations=None):
         super().__init__()
         self.n_iterations = n_iterations  # K of validation and deployment
+        self.tolerance = tolerance  # None: always K iterations
+        self.max_iterations = max_iterations
         self.encoder = MLP(in_dim, 2 * n_hidden, n_hidden, n_layers=0, res=False, act=act)
         self.merge = nn.Linear(2 * n_hidden, n_hidden)
         self.cell = nn.ModuleList([
@@ -51,9 +58,37 @@ class RecurrentTransolver(nn.Module):
         """Outputs after every iteration: a list of K tensors [B, N, out_dim]."""
         return [self.head(z) for z in self.states(x, n_iterations, z0_std)]
 
+    @torch.no_grad()
+    def solve(self, x):
+        """Evaluation only: the state at which each geometry stops [B, N, h], and its number of iterations [B].
+
+        From z_0 = 0, a geometry stops at the first k with ||z_k - z_{k-1}|| / ||z_k|| <= tolerance, and at
+        k = max_iterations otherwise.
+        """
+        c = self.encode(x)
+        z = torch.zeros_like(c)
+        stopped_state = torch.zeros_like(c)
+        iterations = torch.zeros(len(x), dtype=torch.long, device=x.device)  # 0: not stopped yet
+        for k in range(1, self.max_iterations + 1):
+            z_next = self.step(z, c)
+            change = (norm_per_geometry(z_next - z) / norm_per_geometry(z_next)).flatten()
+            stops = (iterations == 0) & ((change <= self.tolerance) | (k == self.max_iterations))
+            stopped_state = torch.where(stops[:, None, None], z_next, stopped_state)
+            iterations = torch.where(stops, k, iterations)
+            z = z_next
+            if (iterations > 0).all():
+                break
+        return stopped_state, iterations
+
     def forward(self, x, fx=None):
-        """Output after `n_iterations` iterations from z_0 = 0. `fx` is unused: it keeps the Transolver's call model(x, None)."""
-        *_, z = self.states(x)
+        """Output from z_0 = 0: after `n_iterations` iterations, or where `solve` stops if a tolerance is set.
+
+        `fx` is unused: it keeps the Transolver's call model(x, None).
+        """
+        if self.tolerance is None:
+            *_, z = self.states(x)
+        else:
+            z, _ = self.solve(x)
         return self.head(z)
 
 
